@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/jobctx"
 	"go.kenn.io/msgvault/internal/oauth"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/synctechsms"
@@ -384,6 +385,100 @@ func TestScheduledSynctechSMSCompletesAfterImport(t *testing.T) {
 	assertSourceMessageCount(t, f.Store, source.ID, 1)
 }
 
+func TestSynctechSMSDriveScheduledHandoffDistinguishesFailures(t *testing.T) {
+	stubScheduledCacheBuild(t)
+	realErr := errors.New("independent import failure")
+	for _, tc := range []struct {
+		name    string
+		cause   error
+		readErr error
+		want    string
+	}{
+		{"clean handoff", jobctx.ErrYieldedToWaiter, context.Canceled, store.SyncStatusPaused},
+		{"manual cancel", context.Canceled, context.Canceled, store.SyncStatusFailed},
+		{"handoff and independent failure", jobctx.ErrYieldedToWaiter, errors.Join(context.Canceled, realErr), store.SyncStatusFailed},
+		{"failure during handoff", jobctx.ErrYieldedToWaiter, realErr, store.SyncStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.NewDefaultConfig()
+			cfg.HomeDir = t.TempDir()
+			cfg.Data.DataDir = cfg.HomeDir
+			ctx, cancel := context.WithCancelCause(testInvocationContext(t.Context(), cfg, invocationOptions{}))
+			defer cancel(nil)
+			f := storetest.New(t)
+			src := synctechDriveTestSource()
+			client := fakeSynctechDriveClient{beforeList: func() { cancel(tc.cause) }, listErr: tc.readErr}
+			err := runConfiguredSynctechSMSSourceWithStoreDriveClient(ctx, f.Store, src, client)
+			if errors.Is(tc.readErr, context.Canceled) {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			if errors.Is(tc.readErr, realErr) {
+				require.ErrorIs(t, err, realErr)
+			}
+			source := getSynctechSource(t, f.Store, src.OwnerPhone)
+			run := getOnlySyncRun(t, f.Store, source.ID)
+			require.Equal(t, tc.want, run.Status)
+			if tc.want == store.SyncStatusPaused {
+				require.Zero(t, run.ErrorsCount)
+				require.False(t, source.LastSyncAt.Valid, "pause is not a completed sync")
+			}
+		})
+	}
+}
+
+func TestSynctechSMSDriveScheduledHandoffResumesOnlyUnfinishedFiles(t *testing.T) {
+	stubScheduledCacheBuild(t)
+	cfg := config.NewDefaultConfig()
+	cfg.HomeDir = t.TempDir()
+	cfg.Data.DataDir = cfg.HomeDir
+	ctx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	interrupted, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	f := storetest.New(t)
+	src := synctechDriveTestSource()
+	now := time.Now()
+	downloads := make([]string, 0, 3)
+	client := fakeSynctechDriveClient{
+		files: []synctechsms.DriveFile{
+			{ID: "first", Name: "sms-1.xml", Checksum: "sum-1", Size: 100, ModifiedTime: now.Add(-45 * time.Minute)},
+			{ID: "second", Name: "sms-2.xml", Checksum: "sum-2", Size: 100, ModifiedTime: now.Add(-30 * time.Minute)},
+		},
+		downloads: map[string]string{
+			"first":  "<smses count=\"1\"><sms address=\"+15551234567\" date=\"1717214400000\" type=\"1\" body=\"first\" read=\"1\" /></smses>",
+			"second": "<smses count=\"1\"><sms address=\"+15557654321\" date=\"1717214460000\" type=\"1\" body=\"second\" read=\"1\" /></smses>",
+		},
+		beforeDownload:  func(id string) { downloads = append(downloads, id) },
+		downloadErrByID: map[string]error{"second": context.Canceled},
+	}
+	originalDownload := client.beforeDownload
+	client.beforeDownload = func(id string) {
+		originalDownload(id)
+		if id == "second" {
+			cancel(jobctx.ErrYieldedToWaiter)
+		}
+	}
+	err := runConfiguredSynctechSMSSourceWithStoreDriveClient(interrupted, f.Store, src, client)
+	require.ErrorIs(t, err, context.Canceled)
+	source := getSynctechSource(t, f.Store, src.OwnerPhone)
+	run := getOnlySyncRun(t, f.Store, source.ID)
+	require.Equal(t, store.SyncStatusPaused, run.Status)
+	require.EqualValues(t, 1, run.MessagesAdded)
+	require.False(t, source.LastSyncAt.Valid)
+	require.Equal(t, "imported", getDriveSourceImportItem(t, f.Store, source.ID, "first").Status)
+	require.Equal(t, "pending", getDriveSourceImportItem(t, f.Store, source.ID, "second").Status)
+
+	client.beforeDownload = originalDownload
+	client.downloadErrByID = nil
+	require.NoError(t, runConfiguredSynctechSMSSourceWithStoreDriveClient(ctx, f.Store, src, client))
+	require.Equal(t, []string{"first", "second", "second"}, downloads)
+	latest, err := f.Store.GetLatestSync(source.ID)
+	require.NoError(t, err)
+	require.Equal(t, store.SyncStatusCompleted, latest.Status)
+	require.Equal(t, "imported", getDriveSourceImportItem(t, f.Store, source.ID, "second").Status)
+	require.True(t, getSynctechSource(t, f.Store, src.OwnerPhone).LastSyncAt.Valid)
+	assertSourceMessageCount(t, f.Store, source.ID, 2)
+}
+
 func stubScheduledCacheBuild(t *testing.T) {
 	t.Helper()
 	old := runScheduledBuildCacheSubprocess
@@ -392,6 +487,8 @@ func stubScheduledCacheBuild(t *testing.T) {
 }
 
 type fakeSynctechDriveClient struct {
+	beforeList      func()
+	beforeDownload  func(string)
 	files           []synctechsms.DriveFile
 	downloads       map[string]string
 	listErr         error
@@ -400,6 +497,9 @@ type fakeSynctechDriveClient struct {
 }
 
 func (f fakeSynctechDriveClient) ListBackupFiles(context.Context, string) ([]synctechsms.DriveFile, error) {
+	if f.beforeList != nil {
+		f.beforeList()
+	}
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -407,6 +507,9 @@ func (f fakeSynctechDriveClient) ListBackupFiles(context.Context, string) ([]syn
 }
 
 func (f fakeSynctechDriveClient) DownloadToFile(_ context.Context, fileID, path string) error {
+	if f.beforeDownload != nil {
+		f.beforeDownload(fileID)
+	}
 	if err := f.downloadErrByID[fileID]; err != nil {
 		return err
 	}

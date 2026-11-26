@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/jobctx"
 	"go.kenn.io/msgvault/internal/oauth"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/synctechsms"
@@ -181,7 +182,10 @@ func runConfiguredSynctechSMSSourceWithStoreDriveClient(ctx context.Context, st 
 	default:
 		return recordSyncAttempt(ctx, synctechsms.SourceType, src.OwnerPhone, fmt.Errorf("unsupported synctech-sms backend %q", src.Backend))
 	}
-	_ = recordSyncAttempt(ctx, synctechsms.SourceType, src.OwnerPhone, err)
+	// A clean handoff is neither an acquisition success nor a failure.
+	if src.Backend != "drive" || !cleanSynctechYield(ctx, err) {
+		_ = recordSyncAttempt(ctx, synctechsms.SourceType, src.OwnerPhone, err)
+	}
 	var refreshErr error
 	if !isDaemonCLISubprocess() {
 		refreshErr = rebuildCacheAfterScheduledSync(
@@ -232,6 +236,10 @@ func runSynctechSMSDriveSource(ctx context.Context, st *store.Store, src config.
 	return runSynctechSMSDriveSourceWithClient(ctx, st, src, opts, client)
 }
 
+func cleanSynctechYield(ctx context.Context, err error) bool {
+	return err != nil && jobctx.YieldedToWaiter(ctx) && jobctx.ErrorAfterYield(ctx, err) == nil
+}
+
 func runSynctechSMSDriveSourceWithClient(ctx context.Context, st *store.Store, src config.SynctechSMSSource, opts synctechsms.ImportOptions, client synctechsms.DriveClient) (summary synctechsms.ImportSummary, retErr error) {
 	if err := validateSynctechSMSDriveSource(src); err != nil {
 		return summary, err
@@ -254,6 +262,20 @@ func runSynctechSMSDriveSourceWithClient(ctx context.Context, st *store.Store, s
 	completed := false
 	defer func() {
 		if !completed && retErr != nil {
+			if cleanSynctechYield(ctx, retErr) {
+				// The queued pass reselects unfinished files from the durable
+				// per-file checksums. Do not advance source last-sync freshness.
+				total := int64(summary.SMSImported + summary.MMSImported + summary.CallsImported)
+				finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				pauseErr := st.PauseSyncWithCheckpoint(finishCtx, syncID, &store.Checkpoint{
+					MessagesProcessed: total, MessagesAdded: total,
+				})
+				cancel()
+				if pauseErr == nil {
+					return
+				}
+				retErr = errors.Join(retErr, fmt.Errorf("record scheduled phone sync handoff: %w", pauseErr))
+			}
 			if failErr := st.FailSync(syncID, retErr.Error()); failErr != nil {
 				logger.Error("failed to mark synctech-sms Drive sync failed",
 					"source", src.Name,
@@ -347,16 +369,20 @@ func importOneDriveBackup(ctx context.Context, st *store.Store, imp *synctechsms
 		return synctechsms.ImportSummary{}, err
 	}
 	if err := client.DownloadToFile(ctx, file.ID, staged); err != nil {
-		item.Status = "failed"
-		item.ErrorMessage = sql.NullString{String: err.Error(), Valid: true}
-		_ = st.UpsertSourceImportItem(ctx, item)
+		if !cleanSynctechYield(ctx, err) {
+			item.Status = "failed"
+			item.ErrorMessage = sql.NullString{String: err.Error(), Valid: true}
+			_ = st.UpsertSourceImportItem(ctx, item)
+		}
 		return synctechsms.ImportSummary{}, err
 	}
 	summary, err := imp.ImportPathIntoSource(ctx, sourceID, staged)
 	if err != nil {
-		item.Status = "failed"
-		item.ErrorMessage = sql.NullString{String: err.Error(), Valid: true}
-		_ = st.UpsertSourceImportItem(ctx, item)
+		if !cleanSynctechYield(ctx, err) {
+			item.Status = "failed"
+			item.ErrorMessage = sql.NullString{String: err.Error(), Valid: true}
+			_ = st.UpsertSourceImportItem(ctx, item)
+		}
 		return summary, err
 	}
 	item.Status = "imported"
