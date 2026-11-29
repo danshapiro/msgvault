@@ -1,10 +1,9 @@
 package mbox
 
 import (
+	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
-
-	"github.com/stretchr/testify/require"
 )
 
 func TestParseFromSeparatorDateStrict_ParsesKnownTZAbbrev(t *testing.T) {
@@ -37,4 +36,28 @@ func TestParseFromSeparatorDateStrict_RejectsUnknownTZAbbrev(t *testing.T) {
 	require.False(t, ok, "expected not ok")
 	_, ok = ParseFromSeparatorDate(line)
 	require.True(t, ok, "expected permissive ParseFromSeparatorDate to accept line for separator detection")
+}
+
+func TestParseFromSeparatorDate_QuotedSender(t *testing.T) {
+	requirements := require.New(t)
+	line := `From "Example Person <person@example.test>" Mon Jan 1 00:00:00 2024`
+	for _, parse := range []func(string) (time.Time, bool){ParseFromSeparatorDate, ParseFromSeparatorDateStrict} {
+		got, ok := parse(line)
+		requirements.
+			True(ok)
+		requirements.
+			Equal(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), got)
+		_, ok = parse(`From "unclosed sender Mon Jan 1 00:00:00 2024`)
+		requirements.
+			False(ok)
+		_, ok = parse(`From "quoted"@example.test Mon Jan 1 00:00:00 2024`)
+		requirements.
+			True(ok, "single-token quoted sender remains supported")
+		_, ok = parse(`From "Example \"Person\" <person@example.test>" Mon Jan 1 00:00:00 2024`)
+		requirements.
+			True(ok, "escaped quotes in a multiword sender")
+		_, ok = parse(`From "Example Person"junk Mon Jan 1 00:00:00 2024`)
+		requirements.
+			False(ok, "a quoted sender must be followed by whitespace")
+	}
 }

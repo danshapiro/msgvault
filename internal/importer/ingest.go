@@ -41,6 +41,12 @@ func IngestRawMessage(
 
 type rawMessageIngestFunc func(context.Context, *store.Store, int64, string, string, []int64, string, string, []byte, time.Time, *slog.Logger) error
 
+type rawMessageOptions struct {
+	strict        bool
+	pstSender     *unresolvedPSTIdentity
+	rawOnlyHashes map[string]struct{}
+}
+
 func rawMessageIngester(images *remoteimage.Fetcher) rawMessageIngestFunc {
 	return func(ctx context.Context, st *store.Store, sourceID int64, identifier, attachmentsDir string, labelIDs []int64, sourceMsgID, rawHash string, raw []byte, fallbackDate time.Time, log *slog.Logger) error {
 		return ingestRawMessage(ctx, st, sourceID, identifier, attachmentsDir, labelIDs, sourceMsgID, rawHash, raw, fallbackDate, log, images, "")
@@ -55,7 +61,7 @@ func ingestRawMessage(
 	log *slog.Logger, images *remoteimage.Fetcher, threadID string,
 ) error {
 	return ingestRawMessageWithCompletion(ctx, st, sourceID, identifier, attachmentsDir, labelIDs,
-		sourceMsgID, rawHash, raw, fallbackDate, log, images, threadID, false)
+		sourceMsgID, rawHash, raw, fallbackDate, log, images, threadID, rawMessageOptions{})
 }
 
 // ingestRawMessageWithCompletion reports, when strict, attachment storage and
@@ -66,18 +72,45 @@ func ingestRawMessage(
 func ingestRawMessageWithCompletion(ctx context.Context, st *store.Store,
 	sourceID int64, identifier, attachmentsDir string, labelIDs []int64,
 	sourceMsgID, rawHash string, raw []byte, fallbackDate time.Time,
-	log *slog.Logger, images *remoteimage.Fetcher, threadID string, strict bool,
+	log *slog.Logger, images *remoteimage.Fetcher, threadID string, opts rawMessageOptions,
 ) error {
 	parsed, parseErr := mime.ParseWithRecovery(raw, "(MIME parse error)")
 	parsed.OmitNULIdentities()
-	if strict && parseErr != nil {
+	pstSender := opts.pstSender
+	// PST-specific metadata is supplied only by the PST importer. A parsed
+	// local-only From token is not an SMTP identity and must not suppress the
+	// fallback or become a participant address.
+	if pstSender != nil {
+		for _, from := range parsed.From {
+			if strings.Contains(from.Email, "@") {
+				pstSender = nil
+				break
+			}
+		}
+		if pstSender != nil {
+			parsed.From = nil
+		}
+	}
+	if opts.strict && parseErr != nil {
 		log.Warn("archived malformed MIME with salvaged headers", "source_msg", sourceMsgID, "error", parseErr)
 	}
 	var completionErr error
 	incomplete := func(err error) {
-		if strict {
+		if opts.strict {
 			completionErr = errors.Join(completionErr, err)
 		}
+	}
+	if len(opts.rawOnlyHashes) > 0 {
+		kept := parsed.Attachments[:0]
+		for _, attachment := range parsed.Attachments {
+			if _, rawOnly := opts.rawOnlyHashes[attachment.ContentHash]; !rawOnly {
+				kept = append(kept, attachment)
+			}
+		}
+		if excluded := len(parsed.Attachments) - len(kept); excluded > 0 {
+			log.Info("attachments retained only in raw MIME", "source_msg", sourceMsgID, "count", excluded)
+		}
+		parsed.Attachments = kept
 	}
 
 	subject := textutil.EnsureUTF8(parsed.Subject)
@@ -111,6 +144,14 @@ func ingestRawMessageWithCompletion(ctx context.Context, st *store.Store,
 	}
 
 	var senderID sql.NullInt64
+	if pstSender != nil {
+		key := pstSender.participantKey(sourceID, sourceMsgID)
+		id, err := st.EnsureParticipantByIdentifierContext(ctx, "pst-unresolved-sender", key, pstSender.Name)
+		if err != nil {
+			return fmt.Errorf("ensure unresolved PST sender: %w", err)
+		}
+		senderID = sql.NullInt64{Int64: id, Valid: true}
+	}
 	if len(parsed.From) > 0 && parsed.From[0].Email != "" {
 		if id, ok := participantMap[parsed.From[0].Email]; ok {
 			senderID = sql.NullInt64{Int64: id, Valid: true}
@@ -198,6 +239,9 @@ func ingestRawMessageWithCompletion(ctx context.Context, st *store.Store,
 		buildRecipientSet("cc", parsed.Cc, participantMap),
 		buildRecipientSet("bcc", parsed.Bcc, participantMap),
 	}
+	if pstSender != nil {
+		recipientSets[0] = store.RecipientSet{Type: "from", ParticipantIDs: []int64{senderID.Int64}, DisplayNames: []string{pstSender.Name}}
+	}
 
 	// Persist atomically
 	messageID, err := st.PersistMessageContext(ctx, &store.MessagePersistData{
@@ -223,7 +267,7 @@ func ingestRawMessageWithCompletion(ctx context.Context, st *store.Store,
 		att := &parsed.Attachments[i]
 		if err := storeAttachment(
 			postCommit,
-			st, attachmentsDir, messageID, att, strict,
+			st, attachmentsDir, messageID, att, opts.strict,
 		); err != nil {
 			incomplete(fmt.Errorf("store attachment: %w", err))
 			log.Warn("failed to store attachment",
@@ -266,6 +310,9 @@ func ingestRawMessageWithCompletion(ctx context.Context, st *store.Store,
 	// FTS: best-effort outside the transaction
 	if st.FTS5Available() {
 		fromAddr := joinEmails(parsed.From)
+		if pstSender != nil {
+			fromAddr = pstSender.Name
+		}
 		toAddrs := joinEmails(parsed.To)
 		ccAddrs := joinEmails(parsed.Cc)
 		if err := st.UpsertFTSContext(
@@ -284,7 +331,7 @@ func ingestRawMessageWithCompletion(ctx context.Context, st *store.Store,
 		return fmt.Errorf("record email reply header: %w", err)
 	}
 
-	if strict {
+	if opts.strict {
 		return errors.Join(emlxRetryable(completionErr), ctx.Err())
 	}
 	return nil

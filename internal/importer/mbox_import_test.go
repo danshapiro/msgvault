@@ -541,7 +541,7 @@ func TestImportMbox_ErrorsCauseSyncFailed(t *testing.T) {
 	assert.NotZero(errorsCount, "errorsCount")
 }
 
-func TestImportMbox_SoftErrorsDoNotFailSync(t *testing.T) {
+func TestImportMbox_OversizedMessageFailsAndCanRetry(t *testing.T) {
 	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	assert := assert.New(t)
@@ -577,15 +577,21 @@ func TestImportMbox_SoftErrorsDoNotFailSync(t *testing.T) {
 	})
 	require.NoError(err, "ImportMbox")
 	assert.NotZero(summary.Errors, "expected errors > 0")
-	assert.False(summary.HardErrors, "expected no hard errors")
+	assert.True(summary.HardErrors, "omitted messages must fail the import")
 
 	var (
 		status      string
 		errorsCount int
 	)
 	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT status, errors_count FROM sync_runs ORDER BY started_at DESC LIMIT 1`).Scan(&status, &errorsCount), "select sync")
-	require.Equal(store.SyncStatusCompleted, status)
+	require.Equal(store.SyncStatusFailed, status)
 	assert.NotZero(errorsCount, "errorsCount")
+	retry, err := ImportMbox(t.Context(), st, mboxPath, MboxImportOptions{
+		SourceType: "mbox", Identifier: "me@example.com", MaxMessageBytes: 1024,
+	})
+	require.NoError(err)
+	assert.False(retry.HardErrors)
+	assert.Equal(int64(2), retry.MessagesAdded)
 }
 
 func TestImportMbox_CheckpointDoesNotAdvancePastFailedIngest(t *testing.T) {
@@ -890,7 +896,7 @@ func (h *cancelOnLogMessageHandler) WithGroup(name string) slog.Handler {
 	}
 }
 
-func TestImportMbox_CheckpointAdvancesPastReaderErrors(t *testing.T) {
+func TestImportMbox_CheckpointRetainsReaderErrorDuringCancellation(t *testing.T) {
 	testutil.SkipIfPostgres(t, "SQLite fixtures require SQLite")
 	require := require.New(t)
 	tmp := t.TempDir()
@@ -915,12 +921,13 @@ func TestImportMbox_CheckpointAdvancesPastReaderErrors(t *testing.T) {
 	mboxPath := filepath.Join(tmp, "export.mbox")
 	require.NoError(os.WriteFile(mboxPath, []byte(mboxData), 0600), "write mbox")
 
-	// Expected resume point is the next message separator after the read error.
+	// The reader reaches a later separator, but the import must retain the
+	// failed message's offset even when cancellation arrives with the warning.
 	f, err := os.Open(mboxPath)
 	require.NoError(err, "open mbox")
 	r := mbox.NewReaderWithMaxMessageBytes(f, maxBytes)
 	_, _ = r.Next() // first message is expected to exceed max size
-	wantOffset := r.NextFromOffset()
+	require.Positive(r.NextFromOffset())
 	_ = f.Close()
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -950,9 +957,9 @@ func TestImportMbox_CheckpointAdvancesPastReaderErrors(t *testing.T) {
 		cursor string
 	)
 	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT status, cursor_before FROM sync_runs ORDER BY started_at DESC LIMIT 1`).Scan(&status, &cursor), "select sync")
-	require.Equal(store.SyncStatusRunning, status)
+	require.Equal(store.SyncStatusFailed, status)
 
 	var cp mboxCheckpoint
 	require.NoError(json.Unmarshal([]byte(cursor), &cp), "unmarshal checkpoint")
-	require.Equal(wantOffset, cp.Offset, "checkpoint offset")
+	require.Zero(cp.Offset, "checkpoint must not skip the unread message")
 }

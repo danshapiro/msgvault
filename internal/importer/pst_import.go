@@ -43,6 +43,9 @@ type PstImportOptions struct {
 	// AttachmentsDir controls where attachment files are written.
 	// Empty string disables disk storage (messages still imported).
 	AttachmentsDir string
+	// RawOnlyAttachmentSHA256 retains matching decoded attachment bytes only
+	// in raw MIME, without creating attachment rows or files. Fresh imports only.
+	RawOnlyAttachmentSHA256 []string
 	// RemoteImages is nil unless remote image archiving was explicitly enabled.
 	RemoteImages *remoteimage.Fetcher
 
@@ -123,9 +126,18 @@ func importPstWithBatchSize(
 		opts.MaxMessageBytes = defaultMaxPstMessageBytes
 	}
 
+	rawOnly, err := ParseRawOnlyAttachmentHashes(opts.RawOnlyAttachmentSHA256)
+	if err != nil {
+		return nil, err
+	}
 	ingestFn := opts.IngestFunc
 	if ingestFn == nil {
 		ingestFn = pstMessageIngester(opts.RemoteImages)
+		if len(rawOnly) > 0 {
+			ingestFn = pstMessageIngesterWithOptions(opts.RemoteImages, rawMessageOptions{rawOnlyHashes: rawOnly})
+		}
+	} else if len(rawOnly) > 0 {
+		return nil, errors.New("raw-only attachments require the default PST ingester")
 	}
 
 	log := opts.Logger
@@ -502,9 +514,11 @@ func importPstWithBatchSize(
 
 		msgIter, err := folder.GetMessageIterator()
 		if err != nil {
-			// ErrMessagesNotFound is expected for empty folders.
+			// Collected folders report messages, so failure can hide content.
 			cp.ErrorsCount++
 			summary.Errors++
+			checkpointBlocked = true
+			hardErrors = true
 			log.Warn("get message iterator failed", "path", entry.Path, "error", err)
 			continue
 		}
@@ -530,20 +544,42 @@ func importPstWithBatchSize(
 				// Not an email (calendar, contact, task, etc.) — skip silently.
 				continue
 			}
+			entry.PSTArchiveID = archiveID
+			if propertyErr := errors.Join(entry.DateError, entry.BodyError, entry.HeaderError); propertyErr != nil {
+				cp.ErrorsCount++
+				summary.Errors++
+				checkpointBlocked = true
+				hardErrors = true
+				log.Warn("read PST message properties failed", "entry_id", entry.EntryID, "error", propertyErr)
+				continue
+			}
+			if entry.RawHTMLAttachment != nil {
+				log.Warn("PST HTML decoding was uncertain; preserving original bytes in an attachment", "entry_id", entry.EntryID)
+			}
+			if entry.RTFWarning != nil {
+				log.Warn("PST RTF text recovery incomplete; preserving original RTF in an attachment", "entry_id", entry.EntryID, "error", entry.RTFWarning)
+			}
+			logUnresolvedPSTRecipients(log, entry)
 
 			attachments, err := pstreader.ReadAttachments(msg, opts.MaxMessageBytes)
 			if err != nil {
 				cp.ErrorsCount++
 				summary.Errors++
+				checkpointBlocked = true
+				hardErrors = true
 				log.Warn("read attachments failed", "entry_id", entry.EntryID, "error", err)
-				// Continue without attachments rather than skipping the message.
-				attachments = nil
+				continue
+			}
+			if reason := entry.MeetingICSOmission(attachments); reason != "" {
+				log.Warn("PST meeting calendar could not be generated; original properties retained", "entry_id", entry.EntryID, "reason", reason)
 			}
 
 			raw, err := pstreader.BuildRFC5322(entry, attachments)
 			if err != nil {
 				cp.ErrorsCount++
 				summary.Errors++
+				checkpointBlocked = true
+				hardErrors = true
 				log.Warn("build RFC5322 failed", "entry_id", entry.EntryID, "error", err)
 				continue
 			}
@@ -551,6 +587,8 @@ func importPstWithBatchSize(
 			if opts.MaxMessageBytes > 0 && int64(len(raw)) > opts.MaxMessageBytes {
 				cp.ErrorsCount++
 				summary.Errors++
+				checkpointBlocked = true
+				hardErrors = true
 				log.Warn("message exceeds size limit; skipping",
 					"entry_id", entry.EntryID,
 					"size", len(raw),
@@ -568,13 +606,7 @@ func importPstWithBatchSize(
 			// different files imported under the same identifier.
 			sourceMsgID := fmt.Sprintf("pst-%s-%s", archiveID, entry.EntryID)
 
-			fallbackDate := entry.SentAt
-			if fallbackDate.IsZero() {
-				fallbackDate = entry.ReceivedAt
-			}
-			if fallbackDate.IsZero() {
-				fallbackDate = entry.CreationTime
-			}
+			fallbackDate := entry.FallbackDate(time.Now())
 
 			pending = append(pending, pendingPstMessage{
 				Raw:          raw,
@@ -599,6 +631,8 @@ func importPstWithBatchSize(
 		if err := msgIter.Err(); err != nil {
 			cp.ErrorsCount++
 			summary.Errors++
+			checkpointBlocked = true
+			hardErrors = true
 			log.Warn("message iterator error", "path", fr.Entry.Path, "error", err)
 		}
 	}
@@ -640,6 +674,16 @@ func importPstWithBatchSize(
 	}
 
 	return summary, nil
+}
+
+// Keep unresolved recipient data in the message while warning without logging
+// the recipient's private name or address.
+func logUnresolvedPSTRecipients(log *slog.Logger, entry *pstreader.MessageEntry) {
+	for _, recipient := range entry.Recipients {
+		if recipient.Unresolved {
+			log.Warn("PST recipient has no usable SMTP address", "entry_id", entry.EntryID, "role", recipient.Role)
+		}
+	}
 }
 
 // finishPstThreads links replies to archived parents and joins split

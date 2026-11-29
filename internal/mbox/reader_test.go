@@ -1,17 +1,16 @@
 package mbox
 
 import (
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"io"
 	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestReader_Next_SplitsAndUnescapes(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	requirements := require.New(t)
+	assertions := assert.New(t)
 	mboxData := strings.Join([]string{
 		"From sender@example.com Mon Jan 1 00:00:00 2024",
 		"Subject: One",
@@ -30,21 +29,50 @@ func TestReader_Next_SplitsAndUnescapes(t *testing.T) {
 	r := NewReader(strings.NewReader(mboxData))
 
 	msg1, err := r.Next()
-	require.NoError(err, "Next()")
-	assert.True(strings.HasPrefix(msg1.FromLine, "From sender@example.com"), "FromLine mismatch: %q", msg1.FromLine)
+	requirements.NoError(err, "Next()")
+	assertions.True(strings.HasPrefix(msg1.FromLine, "From sender@example.com"), "FromLine mismatch: %q", msg1.FromLine)
 	raw1 := string(msg1.Raw)
-	assert.Contains(raw1, "From should-unescape\n", "expected unescaped From line")
-	assert.Contains(raw1, ">From keep-one\n", "expected unescaped >>From -> >From")
-	assert.NotContains(raw1, ">>From keep-one\n", "expected mboxrd unescape to remove one '>'")
+	assertions.Contains(raw1, "From should-unescape\n", "expected unescaped From line")
+	assertions.Contains(raw1, ">From keep-one\n", "expected unescaped >>From -> >From")
+	assertions.NotContains(raw1, ">>From keep-one\n", "expected mboxrd unescape to remove one '>'")
 
 	msg2, err := r.Next()
-	require.NoError(err, "Next() (msg2)")
+	requirements.NoError(err, "Next() (msg2)")
 	raw2 := string(msg2.Raw)
-	assert.Contains(raw2, "Subject: Two\n", "msg2 raw")
-	assert.Contains(raw2, "\n\nBody2\n", "msg2 raw")
+	assertions.Contains(raw2, "Subject: Two\n", "msg2 raw")
+	assertions.Contains(raw2, "\n\nBody2\n", "msg2 raw")
 
 	_, err = r.Next()
-	require.ErrorIs(err, io.EOF, "expected EOF")
+	requirements.ErrorIs(err, io.EOF, "expected EOF")
+}
+
+func TestReader_Next_QuotedSenderSeparator(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	data := strings.Join([]string{
+		"From alice@example.test Mon Jan 1 00:00:00 2024",
+		"Subject: One", "", "First body",
+		`From "not a real separator" because this is ordinary body text`,
+		"",
+		`From "Example Person <person@example.test>" Mon Jan 1 00:00:01 2024`,
+		"Subject: Two", "", "Second body", "",
+	}, "\n")
+	r := NewReader(strings.NewReader(data))
+	first, err := r.Next()
+	requirements.
+		NoError(err)
+	assertions.
+		Contains(string(first.Raw), `From "not a real separator" because this is ordinary body text`)
+	assertions.
+		NotContains(string(first.Raw), "Subject: Two")
+	second, err := r.Next()
+	requirements.
+		NoError(err)
+	assertions.
+		Contains(string(second.Raw), "Subject: Two")
+	_, err = r.Next()
+	assertions.
+		ErrorIs(err, io.EOF)
 }
 
 func TestReader_Next_CanDisableUnescape(t *testing.T) {
@@ -67,8 +95,8 @@ func TestReader_Next_CanDisableUnescape(t *testing.T) {
 }
 
 func TestReader_Next_AllowsLongLines(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	requirements := require.New(t)
+	assertions := assert.New(t)
 	longValue := strings.Repeat("a", 10_000)
 	mboxData := strings.Join([]string{
 		"From sender@example.com Mon Jan 1 00:00:00 2024",
@@ -87,15 +115,15 @@ func TestReader_Next_AllowsLongLines(t *testing.T) {
 	r := NewReader(strings.NewReader(mboxData))
 
 	msg1, err := r.Next()
-	require.NoError(err, "Next() (msg1)")
-	assert.Contains(string(msg1.Raw), "X-Long: "+longValue+"\n", "expected full long header line")
+	requirements.NoError(err, "Next() (msg1)")
+	assertions.Contains(string(msg1.Raw), "X-Long: "+longValue+"\n", "expected full long header line")
 
 	msg2, err := r.Next()
-	require.NoError(err, "Next() (msg2)")
-	assert.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
+	requirements.NoError(err, "Next() (msg2)")
+	assertions.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
 
 	_, err = r.Next()
-	require.ErrorIs(err, io.EOF, "expected EOF")
+	requirements.ErrorIs(err, io.EOF, "expected EOF")
 }
 
 func TestReader_Next_EnforcesMaxMessageBytesAndContinues(t *testing.T) {
@@ -123,8 +151,8 @@ func TestReader_Next_EnforcesMaxMessageBytesAndContinues(t *testing.T) {
 }
 
 func TestReader_Next_DoesNotSplitOnUnescapedFromInBody(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	requirements := require.New(t)
+	assertions := assert.New(t)
 	mboxData := strings.Join([]string{
 		"From sender@example.com Mon Jan 1 00:00:00 2024",
 		"Subject: One",
@@ -143,20 +171,20 @@ func TestReader_Next_DoesNotSplitOnUnescapedFromInBody(t *testing.T) {
 	r := NewReader(strings.NewReader(mboxData))
 
 	msg1, err := r.Next()
-	require.NoError(err, "Next() (msg1)")
-	assert.Contains(string(msg1.Raw), "From this is not a separator\n", "expected body to contain unescaped From line")
+	requirements.NoError(err, "Next() (msg1)")
+	assertions.Contains(string(msg1.Raw), "From this is not a separator\n", "expected body to contain unescaped From line")
 
 	msg2, err := r.Next()
-	require.NoError(err, "Next() (msg2)")
-	assert.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
+	requirements.NoError(err, "Next() (msg2)")
+	assertions.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
 
 	_, err = r.Next()
-	require.ErrorIs(err, io.EOF, "expected EOF")
+	requirements.ErrorIs(err, io.EOF, "expected EOF")
 }
 
 func TestReader_Next_AcceptsNamedTimezoneSeparators(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	requirements := require.New(t)
+	assertions := assert.New(t)
 	mboxData := strings.Join([]string{
 		"From sender@example.com Mon Jan 1 00:00:00 MST 2024",
 		"Subject: One",
@@ -173,20 +201,20 @@ func TestReader_Next_AcceptsNamedTimezoneSeparators(t *testing.T) {
 	r := NewReader(strings.NewReader(mboxData))
 
 	msg1, err := r.Next()
-	require.NoError(err, "Next() (msg1)")
-	assert.Contains(string(msg1.Raw), "Subject: One\n", "msg1 raw")
+	requirements.NoError(err, "Next() (msg1)")
+	assertions.Contains(string(msg1.Raw), "Subject: One\n", "msg1 raw")
 
 	msg2, err := r.Next()
-	require.NoError(err, "Next() (msg2)")
-	assert.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
+	requirements.NoError(err, "Next() (msg2)")
+	assertions.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
 
 	_, err = r.Next()
-	require.ErrorIs(err, io.EOF, "expected EOF")
+	requirements.ErrorIs(err, io.EOF, "expected EOF")
 }
 
 func TestReader_Next_AcceptsRemoteFromSuffixSeparators(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	requirements := require.New(t)
+	assertions := assert.New(t)
 	mboxData := strings.Join([]string{
 		"From sender@example.com Mon Jan 1 00:00:00 2024 remote from mail.example.com",
 		"Subject: One",
@@ -203,20 +231,20 @@ func TestReader_Next_AcceptsRemoteFromSuffixSeparators(t *testing.T) {
 	r := NewReader(strings.NewReader(mboxData))
 
 	msg1, err := r.Next()
-	require.NoError(err, "Next() (msg1)")
-	assert.Contains(string(msg1.Raw), "Subject: One\n", "msg1 raw")
+	requirements.NoError(err, "Next() (msg1)")
+	assertions.Contains(string(msg1.Raw), "Subject: One\n", "msg1 raw")
 
 	msg2, err := r.Next()
-	require.NoError(err, "Next() (msg2)")
-	assert.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
+	requirements.NoError(err, "Next() (msg2)")
+	assertions.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
 
 	_, err = r.Next()
-	require.ErrorIs(err, io.EOF, "expected EOF")
+	requirements.ErrorIs(err, io.EOF, "expected EOF")
 }
 
 func TestReader_Next_AcceptsNoSecondsSeparators(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	requirements := require.New(t)
+	assertions := assert.New(t)
 	mboxData := strings.Join([]string{
 		"From sender@example.com Mon Jan 1 00:00 2024",
 		"Subject: One",
@@ -233,19 +261,19 @@ func TestReader_Next_AcceptsNoSecondsSeparators(t *testing.T) {
 	r := NewReader(strings.NewReader(mboxData))
 
 	msg1, err := r.Next()
-	require.NoError(err, "Next() (msg1)")
-	assert.Contains(string(msg1.Raw), "Subject: One\n", "msg1 raw")
+	requirements.NoError(err, "Next() (msg1)")
+	assertions.Contains(string(msg1.Raw), "Subject: One\n", "msg1 raw")
 
 	msg2, err := r.Next()
-	require.NoError(err, "Next() (msg2)")
-	assert.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
+	requirements.NoError(err, "Next() (msg2)")
+	assertions.Contains(string(msg2.Raw), "Subject: Two\n", "msg2 raw")
 
 	_, err = r.Next()
-	require.ErrorIs(err, io.EOF, "expected EOF")
+	requirements.ErrorIs(err, io.EOF, "expected EOF")
 }
 
 func TestReader_Offset_RespectsSeekPosition(t *testing.T) {
-	require := require.New(t)
+	requirements := require.New(t)
 	mboxData := strings.Join([]string{
 		"From a@example.com Mon Jan 1 00:00:00 2024",
 		"Subject: One",
@@ -260,18 +288,18 @@ func TestReader_Offset_RespectsSeekPosition(t *testing.T) {
 	}, "\n")
 
 	start := strings.Index(mboxData, "From b@example.com")
-	require.GreaterOrEqual(start, 0, "missing second From line")
+	requirements.GreaterOrEqual(start, 0, "missing second From line")
 
 	sr := strings.NewReader(mboxData)
 	_, err := sr.Seek(int64(start), io.SeekStart)
-	require.NoError(err, "Seek()")
+	requirements.NoError(err, "Seek()")
 
 	r := NewReader(sr)
-	require.Equal(int64(start), r.Offset())
+	requirements.Equal(int64(start), r.Offset())
 
 	msg, err := r.Next()
-	require.NoError(err, "Next()")
-	require.True(strings.HasPrefix(msg.FromLine, "From b@example.com"), "unexpected FromLine: %q", msg.FromLine)
+	requirements.NoError(err, "Next()")
+	requirements.True(strings.HasPrefix(msg.FromLine, "From b@example.com"), "unexpected FromLine: %q", msg.FromLine)
 }
 
 func TestValidate_FindsSeparator(t *testing.T) {

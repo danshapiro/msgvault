@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -24,18 +25,80 @@ func saveImportPstState(t *testing.T) func() {
 	prevNoResume := importPstNoResume
 	prevCheckpointInterval := importPstCheckpointInterval
 	prevNoAttachments := importPstNoAttachments
+	prevMaxMessageBytes := importPstMaxMessageBytes
 	return func() {
 		importPstSourceType = prevSourceType
 		importPstSkipFolders = prevSkipFolders
 		importPstNoResume = prevNoResume
 		importPstCheckpointInterval = prevCheckpointInterval
 		importPstNoAttachments = prevNoAttachments
+		importPstMaxMessageBytes = prevMaxMessageBytes
+	}
+}
+
+func TestImportPstCmdHonorsMessageLimit(t *testing.T) {
+	markDaemonCLISubprocessForTest(t)
+	t.Cleanup(saveImportPstState(t))
+	cfg := lifecycleTestConfig(t.TempDir())
+	ctx := withStoreResolverConfig(t, cfg)
+	path, err := filepath.Abs("../../../internal/pst/testdata/support.pst")
+	require.NoError(t, err)
+	importPstSourceType = "pst"
+	importPstNoResume = true
+	importPstMaxMessageBytes = 1
+	cmd := &cobra.Command{Use: "import-pst"}
+	cmd.SetContext(ctx)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	assert.ErrorContains(t, importPstCmd.RunE(cmd, []string{"owner@example.test", path}), "import completed with")
+}
+
+func TestImportMboxCmdHonorsMessageLimit(t *testing.T) {
+	markDaemonCLISubprocessForTest(t)
+	previousLimit := importMboxMaxMessageBytes
+	previousType := importMboxSourceType
+	previousResume := importMboxNoResume
+	t.Cleanup(func() {
+		importMboxMaxMessageBytes = previousLimit
+		importMboxSourceType = previousType
+		importMboxNoResume = previousResume
+	})
+	dir := t.TempDir()
+	ctx := withStoreResolverConfig(t, lifecycleTestConfig(dir))
+	path := filepath.Join(dir, "messages.mbox")
+	require.NoError(t, os.WriteFile(path, []byte("From alice@example.com Mon Jan 1 00:00:00 2024\nSubject: hello\n\nbody\n"), 0600))
+	importMboxSourceType = "mbox"
+	importMboxNoResume = true
+	importMboxMaxMessageBytes = 1
+	cmd := &cobra.Command{Use: "import-mbox"}
+	cmd.SetContext(ctx)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	assert.ErrorContains(t, importMboxCmd.RunE(cmd, []string{"owner@example.test", path}), "import completed with")
+}
+
+func TestImportMessageLimitIsForwardedToDaemon(t *testing.T) {
+	for _, cmd := range []*cobra.Command{importPstCmd, importMboxCmd} {
+		t.Run(cmd.Name(), func(t *testing.T) {
+			requirements := require.New(t)
+			flag := cmd.Flags().Lookup("max-message-bytes")
+			requirements.NotNil(flag)
+			oldValue, oldChanged := flag.Value.String(), flag.Changed
+			t.Cleanup(func() {
+				assert.NoError(t, flag.Value.Set(oldValue))
+				flag.Changed = oldChanged
+			})
+			requirements.NoError(cmd.Flags().Set("max-message-bytes", "4096"))
+			args, err := daemonCLIArgsFromCobra(cmd, []string{"owner@example.test", "archive"})
+			requirements.NoError(err)
+			assert.Contains(t, args, "--max-message-bytes=4096")
+		})
 	}
 }
 
 func TestImportPstRunsPostSourceMigrationForEligibleSourceTypes(t *testing.T) {
-	assert := assert.New(t)
-	require :=
+	assertions := assert.New(t)
+	requirements :=
 		require.New(t)
 
 	markDaemonCLISubprocessForTest(t)
@@ -49,14 +112,14 @@ func TestImportPstRunsPostSourceMigrationForEligibleSourceTypes(t *testing.T) {
 	st := testutil.NewSQLiteTestStoreAt(t, testCfg.DatabaseDSN())
 
 	emailSource, err := st.GetOrCreateSource("gmail", "mailbox@example.com")
-	require.NoError(
+	requirements.NoError(
 		err, "create eligible email source")
 
-	require.NoError(
+	requirements.NoError(
 		st.Close(), "close seed store")
 
 	pstPath, err := filepath.Abs("../../../internal/pst/testdata/support.pst")
-	require.NoError(
+	requirements.NoError(
 		err, "pst fixture path")
 
 	importPstSourceType = "pst"
@@ -72,43 +135,43 @@ func TestImportPstRunsPostSourceMigrationForEligibleSourceTypes(t *testing.T) {
 	cmd.SetErr(io.Discard)
 
 	err = importPstCmd.RunE(cmd, []string{"archive@example.com", pstPath})
-	require.NoError(
+	requirements.NoError(
 		err, "import-pst")
 
-	assert.Contains(stdout.String(), "Import complete.", "stdout")
+	assertions.Contains(stdout.String(), "Import complete.", "stdout")
 
 	st, err = store.Open(testCfg.DatabaseDSN())
-	require.NoError(
+	requirements.NoError(
 		err, "open store after import")
 
 	t.Cleanup(func() { _ = st.Close() })
 
 	emailIDs, err := st.ListAccountIdentities(emailSource.ID)
-	require.NoError(
+	requirements.NoError(
 		err, "ListAccountIdentities gmail")
 
-	require.Len(emailIDs, 1, "post-source migration should run for eligible email sources")
-	assert.Equal("legacy@example.com", emailIDs[0].Address, "migrated identity address")
+	requirements.Len(emailIDs, 1, "post-source migration should run for eligible email sources")
+	assertions.Equal("legacy@example.com", emailIDs[0].Address, "migrated identity address")
 
 	pstSources, err := st.GetSourcesByIdentifier("archive@example.com")
-	require.NoError(
+	requirements.NoError(
 		err, "get imported source")
 
-	require.Len(pstSources, 1, "imported source")
-	assert.Equal("pst", pstSources[0].SourceType, "imported source type")
+	requirements.Len(pstSources, 1, "imported source")
+	assertions.Equal("pst", pstSources[0].SourceType, "imported source type")
 	pstIDs, err := st.ListAccountIdentities(pstSources[0].ID)
-	require.NoError(
+	requirements.NoError(
 		err, "ListAccountIdentities imported source")
 
-	require.Len(pstIDs, 2, "eligible imported source should keep default and migrated identities")
-	assert.Equal("archive@example.com", pstIDs[0].Address, "default identity")
-	assert.Equal("account-identifier", pstIDs[0].SourceSignal, "default identity signal")
-	assert.Equal("legacy@example.com", pstIDs[1].Address, "migrated identity")
+	requirements.Len(pstIDs, 2, "eligible imported source should keep default and migrated identities")
+	assertions.Equal("archive@example.com", pstIDs[0].Address, "default identity")
+	assertions.Equal("account-identifier", pstIDs[0].SourceSignal, "default identity signal")
+	assertions.Equal("legacy@example.com", pstIDs[1].Address, "migrated identity")
 }
 
 func TestRunPstPostImportMigrationsConfirmsDefaultIdentityBeforeHardErrorMigration(t *testing.T) {
-	assert := assert.New(t)
-	require :=
+	assertions := assert.New(t)
+	requirements :=
 		require.New(t)
 
 	tmp := t.TempDir()
@@ -120,24 +183,24 @@ func TestRunPstPostImportMigrationsConfirmsDefaultIdentityBeforeHardErrorMigrati
 	st := testutil.NewSQLiteTestStoreAt(t, testCfg.DatabaseDSN())
 
 	src, err := st.GetOrCreateSource("mbox", "archive@example.com")
-	require.NoError(
+	requirements.NoError(
 		err, "create source")
 
 	err = runPstPostImportMigrations(t.Context(), io.Discard, st, &importer.PstImportSummary{
 		SourceID:   src.ID,
 		HardErrors: true,
 	}, "mbox", "archive@example.com", invocationFromContext(testCtx))
-	require.NoError(
+	requirements.NoError(
 		err, "post-import migrations")
 
 	ids, err := st.ListAccountIdentities(src.ID)
-	require.NoError(
+	requirements.NoError(
 		err, "ListAccountIdentities")
 
-	require.Len(ids, 2, "hard-error migration should not suppress the source identifier")
-	assert.Equal("archive@example.com", ids[0].Address, "default identity")
-	assert.Equal("account-identifier", ids[0].SourceSignal, "default identity signal")
-	assert.Equal("legacy@example.com", ids[1].Address, "migrated identity")
+	requirements.Len(ids, 2, "hard-error migration should not suppress the source identifier")
+	assertions.Equal("archive@example.com", ids[0].Address, "default identity")
+	assertions.Equal("account-identifier", ids[0].SourceSignal, "default identity signal")
+	assertions.Equal("legacy@example.com", ids[1].Address, "migrated identity")
 }
 
 // cancelOnLogMessageHandler cancels once when a record with the given message
@@ -164,7 +227,7 @@ func (h *cancelOnLogMessageHandler) Handle(_ context.Context, record slog.Record
 // fail, and the command would return that error without printing the summary
 // or migrating the legacy identity.
 func TestImportPstInterruptedRunsMigrationAndPrintsSummary(t *testing.T) {
-	assert, require := assert.New(t), require.New(t)
+	assertions, requirements := assert.New(t), require.New(t)
 
 	markDaemonCLISubprocessForTest(t)
 	tmp := t.TempDir()
@@ -174,10 +237,10 @@ func TestImportPstInterruptedRunsMigrationAndPrintsSummary(t *testing.T) {
 	testCtx := withStoreResolverConfig(t, testCfg)
 	st := testutil.NewSQLiteTestStoreAt(t, testCfg.DatabaseDSN())
 	emailSource, err := st.GetOrCreateSource("gmail", "mailbox@example.com")
-	require.NoError(err, "create eligible email source")
-	require.NoError(st.Close(), "close seed store")
+	requirements.NoError(err, "create eligible email source")
+	requirements.NoError(st.Close(), "close seed store")
 	pstPath, err := filepath.Abs("../../../internal/pst/testdata/support.pst")
-	require.NoError(err, "pst fixture path")
+	requirements.NoError(err, "pst fixture path")
 	importPstSourceType = "pst"
 	importPstNoResume = true
 	importPstCheckpointInterval = 200
@@ -196,15 +259,15 @@ func TestImportPstInterruptedRunsMigrationAndPrintsSummary(t *testing.T) {
 	cmd.SetErr(io.Discard)
 
 	err = importPstCmd.RunE(cmd, []string{"archive@example.com", pstPath})
-	require.ErrorIs(ctx.Err(), context.Canceled, "the import must be interrupted")
-	assert.Contains(stdout.String(), "Import interrupted. Run again to resume.", "stdout")
-	require.ErrorIs(err, context.Canceled, "import-pst")
+	requirements.ErrorIs(ctx.Err(), context.Canceled, "the import must be interrupted")
+	assertions.Contains(stdout.String(), "Import interrupted. Run again to resume.", "stdout")
+	requirements.ErrorIs(err, context.Canceled, "import-pst")
 
 	st, err = store.Open(testCfg.DatabaseDSN())
-	require.NoError(err, "open store after import")
+	requirements.NoError(err, "open store after import")
 	t.Cleanup(func() { _ = st.Close() })
 	emailIDs, err := st.ListAccountIdentities(emailSource.ID)
-	require.NoError(err, "ListAccountIdentities gmail")
-	require.Len(emailIDs, 1, "the post-import migration must run for the interrupted import")
-	assert.Equal("legacy@example.com", emailIDs[0].Address, "migrated identity address")
+	requirements.NoError(err, "ListAccountIdentities gmail")
+	requirements.Len(emailIDs, 1, "the post-import migration must run for the interrupted import")
+	assertions.Equal("legacy@example.com", emailIDs[0].Address, "migrated identity address")
 }

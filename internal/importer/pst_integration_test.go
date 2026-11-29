@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	pstlib "github.com/mooijtech/go-pst/v6/pkg"
+	"github.com/mooijtech/go-pst/v6/pkg/properties"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pstreader "go.kenn.io/msgvault/internal/pst"
@@ -19,6 +22,76 @@ import (
 )
 
 const pstTestdataDir = "../pst/testdata"
+
+func TestImportPst_SizeLimitFailsInsteadOfImportingPartialMessages(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	st := openIntegrationStore(t)
+	mock := &mockIngestFunc{}
+	summary, err := ImportPst(t.Context(), st, filepath.Join(pstTestdataDir, "support.pst"), PstImportOptions{
+		Identifier: "owner@example.test", NoResume: true, MaxMessageBytes: 1, IngestFunc: mock.fn,
+	})
+	requirements.NoError(err)
+	assertions.True(summary.HardErrors)
+	assertions.Positive(summary.Errors)
+	assertions.Empty(mock.calls)
+	var status string
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), `SELECT status FROM sync_runs ORDER BY id DESC LIMIT 1`).Scan(&status))
+	assertions.Equal(store.SyncStatusFailed, status)
+
+	retry, err := ImportPst(t.Context(), st, filepath.Join(pstTestdataDir, "support.pst"), PstImportOptions{
+		Identifier: "owner@example.test", IngestFunc: mock.fn,
+	})
+	requirements.NoError(err)
+	assertions.False(retry.HardErrors)
+	assertions.Len(mock.calls, 17, "retry should process every previously omitted message")
+}
+
+func TestImportPst_PassesRealMessageDateToIngestion(t *testing.T) {
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	path := filepath.Join(pstTestdataDir, "support.pst")
+	f, err := pstreader.Open(path)
+	requirements.NoError(err)
+	t.Cleanup(func() { assert.NoError(t, f.Close()) })
+	var expectedID string
+	var expected time.Time
+	requirements.NoError(f.WalkFolders(func(entry pstreader.FolderEntry, folder *pstlib.Folder) error {
+		if entry.MsgCount == 0 {
+			return nil
+		}
+		iter, err := folder.GetMessageIterator()
+		if err != nil {
+			return fmt.Errorf("read fixture folder: %w", err)
+		}
+		for iter.Next() {
+			msg := iter.Value()
+			props, ok := msg.Properties.(*properties.Message)
+			if !ok || props.GetClientSubmitTime() == 0 || expectedID != "" {
+				continue
+			}
+			date := time.Unix(0, props.GetClientSubmitTime()).UTC()
+			if date.Year() >= 1990 && date.Year() < 2026 {
+				expectedID = fmt.Sprintf("-%d", msg.Identifier)
+				expected = date
+			}
+		}
+		return iter.Err()
+	}))
+	requirements.NotEmpty(expectedID)
+	mock := &mockIngestFunc{}
+	st := openIntegrationStore(t)
+	summary, err := ImportPst(t.Context(), st, path, PstImportOptions{Identifier: "owner@example.test", NoResume: true, IngestFunc: mock.fn})
+	requirements.NoError(err)
+	requirements.Zero(summary.Errors)
+	for _, call := range mock.calls {
+		if strings.HasSuffix(call.SourceMsgID, expectedID) {
+			assertions.Equal(expected, call.FallbackDate)
+			return
+		}
+	}
+	assertions.Fail("expected message was not passed to ingestion")
+}
 
 func openIntegrationStore(t *testing.T) *store.Store {
 	t.Helper()
@@ -31,7 +104,7 @@ func openIntegrationStore(t *testing.T) *store.Store {
 // TestImportPst_SupportPST imports the real support.pst fixture and asserts
 // the expected message counts and deduplication behaviour.
 func TestImportPst_SupportPST(t *testing.T) {
-	assert := assert.New(t)
+	assertions := assert.New(t)
 	st := openIntegrationStore(t)
 	pstPath := filepath.Join(pstTestdataDir, "support.pst")
 
@@ -42,24 +115,24 @@ func TestImportPst_SupportPST(t *testing.T) {
 	require.NoError(t, err, "ImportPst")
 
 	// support.pst has 17 email messages across Drafts (6) and Sent Messages (11).
-	assert.Equal(int64(17), summary.MessagesProcessed, "MessagesProcessed")
-	assert.Equal(int64(17), summary.MessagesAdded, "MessagesAdded")
-	assert.Equal(int64(0), summary.MessagesSkipped, "MessagesSkipped on first import")
-	assert.Equal(int64(0), summary.Errors, "Errors")
-	assert.False(summary.HardErrors, "HardErrors")
-	assert.Positive(summary.FoldersImported, "FoldersImported")
-	assert.Equal(int64(0), summary.Errors, "Errors")
-	assert.Equal(2, summary.FoldersTotal, "FoldersTotal")
+	assertions.Equal(int64(17), summary.MessagesProcessed, "MessagesProcessed")
+	assertions.Equal(int64(17), summary.MessagesAdded, "MessagesAdded")
+	assertions.Equal(int64(0), summary.MessagesSkipped, "MessagesSkipped on first import")
+	assertions.Equal(int64(0), summary.Errors, "Errors")
+	assertions.False(summary.HardErrors, "HardErrors")
+	assertions.Positive(summary.FoldersImported, "FoldersImported")
+	assertions.Equal(int64(0), summary.Errors, "Errors")
+	assertions.Equal(2, summary.FoldersTotal, "FoldersTotal")
 }
 
 func TestImportPst_SearchFolderResume(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
+	assertions := assert.New(t)
+	requirements := require.New(t)
 	pstPath := filepath.Join(pstTestdataDir, "support.pst")
 	absPath, err := filepath.Abs(pstPath)
-	require.NoError(err, "abs PST path")
+	requirements.NoError(err, "abs PST path")
 	archiveID, err := pstArchiveFingerprint(absPath)
-	require.NoError(err, "PST fingerprint")
+	requirements.NoError(err, "PST fingerprint")
 
 	tests := []struct {
 		name          string
@@ -103,19 +176,19 @@ func TestImportPst_SearchFolderResume(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openIntegrationStore(t)
 			src, err := st.GetOrCreateSource("pst", "resume@example.com")
-			require.NoError(err, "get/create source")
+			requirements.NoError(err, "get/create source")
 			syncID, err := st.StartSync(src.ID, "import-pst")
-			require.NoError(err, "start sync")
+			requirements.NoError(err, "start sync")
 			cp := store.Checkpoint{
 				MessagesProcessed: 9,
 				MessagesAdded:     9,
 				ErrorsCount:       1,
 			}
-			require.NoError(savePstCheckpoint(
+			requirements.NoError(savePstCheckpoint(
 				st, syncID, absPath, archiveID,
 				tc.folderIndex, tc.folderPath, tc.messageIndex, &cp,
 			), "save checkpoint")
-			require.NoError(st.FailSync(syncID, "worker stopped"), "fail prior sync")
+			requirements.NoError(st.FailSync(syncID, "worker stopped"), "fail prior sync")
 
 			mock := &mockIngestFunc{}
 			summary, err := ImportPst(t.Context(), st, pstPath, PstImportOptions{
@@ -123,37 +196,40 @@ func TestImportPst_SearchFolderResume(t *testing.T) {
 				CheckpointInterval: 1,
 				IngestFunc:         mock.fn,
 			})
-			require.NoError(err, "ImportPst")
-			require.True(summary.WasResumed, "expected checkpoint resume")
-			assert.Len(mock.calls, tc.wantCalls, "ingest calls")
-			assert.Equal(tc.wantFolders, summary.FoldersImported, "FoldersImported")
-			assert.Equal(tc.wantProcessed, summary.MessagesProcessed, "MessagesProcessed")
+			requirements.NoError(err, "ImportPst")
+			requirements.True(summary.WasResumed, "expected checkpoint resume")
+			assertions.Len(mock.calls, tc.wantCalls, "ingest calls")
+			assertions.Equal(tc.wantFolders, summary.FoldersImported, "FoldersImported")
+			assertions.Equal(tc.wantProcessed, summary.MessagesProcessed, "MessagesProcessed")
 
 			var errorsCount int64
-			require.NoError(st.DB().QueryRowContext(
+			requirements.NoError(st.DB().QueryRowContext(
 				t.Context(),
 				`SELECT errors_count FROM sync_runs ORDER BY id DESC LIMIT 1`,
 			).Scan(&errorsCount), "read resumed checkpoint")
-			assert.Equal(int64(1), errorsCount, "prior errors retained")
+			assertions.Equal(int64(1), errorsCount, "prior errors retained")
 		})
 	}
 }
 
 func countEmptyAttachmentTables(t *testing.T, path string) int {
 	t.Helper()
-	require := require.New(t)
+	requirements := require.New(t)
 
 	pst, err := pstreader.Open(path)
-	require.NoError(err, "open PST")
+	requirements.NoError(err, "open PST")
 	t.Cleanup(func() {
-		require.NoError(pst.Close(), "close PST")
+		requirements.NoError(pst.Close(), "close PST")
 	})
 
 	count := 0
-	require.NoError(pst.WalkFolders(func(entry pstreader.FolderEntry, folder *pstlib.Folder) error {
+	requirements.NoError(pst.WalkFolders(func(entry pstreader.FolderEntry, folder *pstlib.Folder) error {
+		if entry.MsgCount == 0 {
+			return nil
+		}
 		msgIter, err := folder.GetMessageIterator()
 		if err != nil {
-			return nil //nolint:nilerr // skip folders whose message iterator cannot be read
+			return fmt.Errorf("read fixture messages: %w", err)
 		}
 		for msgIter.Next() {
 			msg := msgIter.Value()
@@ -179,9 +255,9 @@ func TestImportPst_EmptyAttachmentTableArchive(t *testing.T) {
 	if pstPath == "" {
 		t.Skip("set MSGVAULT_TEST_PST_EMPTY_ATTACHMENT_TABLE to a PST containing an empty attachment table")
 	}
-	require := require.New(t)
-	assert := assert.New(t)
-	require.Positive(countEmptyAttachmentTables(t, pstPath), "archive has no empty attachment table")
+	requirements := require.New(t)
+	assertions := assert.New(t)
+	requirements.Positive(countEmptyAttachmentTables(t, pstPath), "archive has no empty attachment table")
 
 	var logs bytes.Buffer
 	st := openIntegrationStore(t)
@@ -190,17 +266,17 @@ func TestImportPst_EmptyAttachmentTableArchive(t *testing.T) {
 		NoResume:   true,
 		Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
 	})
-	require.NoError(err, "ImportPst")
-	assert.NotContains(logs.String(), "read attachments failed")
-	assert.Positive(summary.MessagesProcessed, "MessagesProcessed")
-	assert.False(summary.HardErrors, "HardErrors")
+	requirements.NoError(err, "ImportPst")
+	assertions.NotContains(logs.String(), "read attachments failed")
+	assertions.Positive(summary.MessagesProcessed, "MessagesProcessed")
+	assertions.False(summary.HardErrors, "HardErrors")
 }
 
 // TestImportPst_SupportPST_Idempotent verifies that re-importing the same PST
 // skips all messages (content-hash deduplication).
 func TestImportPst_SupportPST_Idempotent(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
+	requirements := require.New(t)
+	assertions := assert.New(t)
 	st := openIntegrationStore(t)
 	pstPath := filepath.Join(pstTestdataDir, "support.pst")
 	opts := PstImportOptions{
@@ -210,68 +286,68 @@ func TestImportPst_SupportPST_Idempotent(t *testing.T) {
 
 	// First import.
 	first, err := ImportPst(t.Context(), st, pstPath, opts)
-	require.NoError(err, "first ImportPst")
-	require.NotZero(first.MessagesAdded, "first import added no messages")
+	requirements.NoError(err, "first ImportPst")
+	requirements.NotZero(first.MessagesAdded, "first import added no messages")
 
 	// Second import — everything should be skipped.
 	second, err := ImportPst(t.Context(), st, pstPath, opts)
-	require.NoError(err, "second ImportPst")
-	assert.Equal(first.MessagesAdded, second.MessagesSkipped,
+	requirements.NoError(err, "second ImportPst")
+	assertions.Equal(first.MessagesAdded, second.MessagesSkipped,
 		"second import skipped count should equal first import added count")
-	assert.Equal(int64(0), second.MessagesAdded, "second import: added")
+	assertions.Equal(int64(0), second.MessagesAdded, "second import: added")
 }
 
 func TestImportPst_DoesNotCheckpointPastHeaderRepairFailure(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
+	assertions := assert.New(t)
+	requirements := require.New(t)
 	st := openIntegrationStore(t)
 	pstPath := filepath.Join(pstTestdataDir, "support.pst")
 	first, err := ImportPst(t.Context(), st, pstPath, PstImportOptions{
 		Identifier: "owner@example.test",
 		NoResume:   true,
 	})
-	require.NoError(err)
-	require.Zero(first.Errors)
+	requirements.NoError(err)
+	requirements.Zero(first.Errors)
 
 	var failedID int64
-	require.NoError(st.DB().QueryRowContext(t.Context(), `
+	requirements.NoError(st.DB().QueryRowContext(t.Context(), `
 		SELECT id FROM messages
 		WHERE source_id = ? AND rfc822_message_id IS NOT NULL AND rfc822_message_id <> ''
 		ORDER BY id LIMIT 1
 	`, first.SourceID).Scan(&failedID))
 	var laterMessages int
-	require.NoError(st.DB().QueryRowContext(
+	requirements.NoError(st.DB().QueryRowContext(
 		t.Context(),
 		`SELECT COUNT(*) FROM messages WHERE source_id = ? AND id > ?`, first.SourceID, failedID,
 	).Scan(&laterMessages))
-	require.GreaterOrEqual(laterMessages, 2, "the failed repair must have a later batch")
+	requirements.GreaterOrEqual(laterMessages, 2, "the failed repair must have a later batch")
 	_, err = st.DB().ExecContext(t.Context(), `UPDATE messages SET metadata = '{' WHERE id = ?`, failedID)
-	require.NoError(err)
+	requirements.NoError(err)
 
 	failed, err := importPstWithBatchSize(t.Context(), st, pstPath, PstImportOptions{
 		Identifier:         "owner@example.test",
 		NoResume:           true,
 		CheckpointInterval: 1,
 	}, 2)
-	require.NoError(err)
-	require.True(failed.HardErrors)
-	require.Equal(int64(1), failed.Errors)
+	requirements.NoError(err)
+	requirements.True(failed.HardErrors)
+	requirements.Equal(int64(1), failed.Errors)
 
 	_, err = st.DB().ExecContext(t.Context(), `UPDATE messages SET metadata = NULL WHERE id = ?`, failedID)
-	require.NoError(err)
+	requirements.NoError(err)
 	resumed, err := ImportPst(t.Context(), st, pstPath, PstImportOptions{
 		Identifier:         "owner@example.test",
 		CheckpointInterval: 1,
 	})
-	require.NoError(err)
-	require.True(resumed.WasResumed)
+	requirements.NoError(err)
+	requirements.True(resumed.WasResumed)
 
 	var metadata string
-	require.NoError(st.DB().QueryRowContext(
+	requirements.NoError(st.DB().QueryRowContext(
 		t.Context(),
 		`SELECT COALESCE(metadata, '') FROM messages WHERE id = ?`, failedID,
 	).Scan(&metadata))
-	assert.Contains(metadata, `"pst_thread_key"`)
+	assertions.Contains(metadata, `"pst_thread_key"`)
 }
 
 // TestImportPst_SupportPST_CrossFolderLabels verifies that duplicate messages
@@ -348,8 +424,8 @@ func TestImportPst_ContextCancellationResumesWithoutSkippingMessages(t *testing.
 		{"between batches", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert := assert.New(t)
-			require := require.New(t)
+			assertions := assert.New(t)
+			requirements := require.New(t)
 			st := openIntegrationStore(t)
 			pstPath := filepath.Join(pstTestdataDir, "support.pst")
 			ctx, cancel := context.WithCancel(t.Context())
@@ -373,41 +449,36 @@ func TestImportPst_ContextCancellationResumesWithoutSkippingMessages(t *testing.
 					return err
 				},
 			}, tc.batchSize)
-			require.NoError(err, "an interrupted import reports through the summary, not an error")
-			require.Equal(1, ingestCalls)
-			require.Equal(int64(1), interrupted.MessagesAdded)
+			requirements.NoError(err, "an interrupted import reports through the summary, not an error")
+			requirements.Equal(1, ingestCalls)
+			requirements.Equal(int64(1), interrupted.MessagesAdded)
 
 			resumed, err := ImportPst(t.Context(), st, pstPath, PstImportOptions{
 				Identifier: "owner@example.test",
 			})
-			require.NoError(err)
-			assert.True(resumed.WasResumed)
+			requirements.NoError(err)
+			assertions.True(resumed.WasResumed)
 
 			var messageCount int64
-			require.NoError(st.DB().QueryRowContext(
+			requirements.NoError(st.DB().QueryRowContext(
 				t.Context(),
 				`SELECT COUNT(*) FROM messages WHERE source_id = ?`, interrupted.SourceID,
 			).Scan(&messageCount))
-			assert.Equal(int64(17), messageCount)
+			assertions.Equal(int64(17), messageCount)
 		})
 	}
 }
 
-// TestImportPst_32BitPST verifies that a 32-bit format PST is handled
-// gracefully. go-pst may fail to read sub-folder metadata in 32-bit files;
-// the importer skips those branches and completes without error.
+// A folder traversal failure must not be reported as a successful import.
 func TestImportPst_32BitPST(t *testing.T) {
 	st := openIntegrationStore(t)
 	pstPath := filepath.Join(pstTestdataDir, "32-bit.pst")
 
-	summary, err := ImportPst(t.Context(), st, pstPath, PstImportOptions{
+	_, err := ImportPst(t.Context(), st, pstPath, PstImportOptions{
 		Identifier: "user@example.com",
 		NoResume:   true,
 	})
-	require.NoError(t, err, "ImportPst")
-	// 32-bit.pst has no readable email messages.
-	assert.Equal(t, int64(0), summary.MessagesProcessed, "MessagesProcessed")
-	assert.False(t, summary.HardErrors, "HardErrors")
+	require.ErrorContains(t, err, "read subfolders")
 }
 
 // A cancel that lands after an existing message's header repair commits
@@ -416,14 +487,14 @@ func TestImportPst_32BitPST(t *testing.T) {
 //
 // Not parallel: it replaces the process-wide slog default and SQL log options.
 func TestImportPst_CancelAfterHeaderRepairRestoresFolderLabel(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
+	assertions := assert.New(t)
+	requirements := require.New(t)
 	st := openIntegrationStore(t)
 	pstPath := filepath.Join(pstTestdataDir, "support.pst")
 	opts := PstImportOptions{Identifier: "owner@example.test"}
 	first, err := ImportPst(t.Context(), st, pstPath, opts)
-	require.NoError(err)
-	require.Zero(first.Errors)
+	requirements.NoError(err)
+	requirements.Zero(first.Errors)
 
 	db := st.DB()
 	messageLabels := func() []string {
@@ -431,46 +502,46 @@ func TestImportPst_CancelAfterHeaderRepairRestoresFolderLabel(t *testing.T) {
 			SELECT ml.message_id || ':' || ml.label_id FROM message_labels ml
 			JOIN messages m ON m.id = ml.message_id
 			WHERE m.source_id = ? ORDER BY ml.message_id, ml.label_id`, first.SourceID)
-		require.NoError(err)
-		defer func() { require.NoError(rows.Close()) }()
+		requirements.NoError(err)
+		defer func() { requirements.NoError(rows.Close()) }()
 		var labels []string
 		for rows.Next() {
 			var label string
-			require.NoError(rows.Scan(&label))
+			requirements.NoError(rows.Scan(&label))
 			labels = append(labels, label)
 		}
-		require.NoError(rows.Err())
+		requirements.NoError(rows.Err())
 		return labels
 	}
 	want := messageLabels()
-	require.NotEmpty(want)
+	requirements.NotEmpty(want)
 
 	// Drop the folder labels the re-import must restore, and the header facts
 	// whose repair is the commit the cancel waits for.
 	_, err = db.ExecContext(t.Context(), `DELETE FROM message_labels
 		WHERE message_id IN (SELECT id FROM messages WHERE source_id = ?)`, first.SourceID)
-	require.NoError(err)
+	requirements.NoError(err)
 	_, err = db.ExecContext(t.Context(),
 		`UPDATE messages SET rfc822_message_id = NULL WHERE source_id = ?`, first.SourceID)
-	require.NoError(err)
+	requirements.NoError(err)
 
 	queryCtx := context.WithoutCancel(t.Context())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	canceled := testutil.CancelAfterCommit(t, cancel, func() bool {
 		var repaired int
-		require.NoError(db.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM messages
+		requirements.NoError(db.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM messages
 			WHERE source_id = ? AND rfc822_message_id IS NOT NULL`, first.SourceID).Scan(&repaired))
 		return repaired > 0
 	})
 
 	interrupted, err := ImportPst(ctx, st, pstPath, opts)
-	require.NoError(err, "an interrupted import reports through the summary, not an error")
-	require.True(canceled(), "the cancel must land after a header repair commits")
-	require.Less(interrupted.MessagesProcessed, first.MessagesProcessed, "the cancel must stop the import")
+	requirements.NoError(err, "an interrupted import reports through the summary, not an error")
+	requirements.True(canceled(), "the cancel must land after a header repair commits")
+	requirements.Less(interrupted.MessagesProcessed, first.MessagesProcessed, "the cancel must stop the import")
 
 	resumed, err := ImportPst(t.Context(), st, pstPath, opts)
-	require.NoError(err)
-	require.True(resumed.WasResumed)
-	assert.Equal(want, messageLabels(), "every message must regain its folder labels")
+	requirements.NoError(err)
+	requirements.True(resumed.WasResumed)
+	assertions.Equal(want, messageLabels(), "every message must regain its folder labels")
 }

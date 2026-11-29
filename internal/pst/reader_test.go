@@ -1,10 +1,13 @@
 package pst_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	pstlib "github.com/mooijtech/go-pst/v6/pkg"
+	"github.com/mooijtech/go-pst/v6/pkg/properties"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pstreader "go.kenn.io/msgvault/internal/pst"
@@ -99,6 +102,48 @@ func TestExtractMessages_SupportPST(t *testing.T) {
 	assert.False(found.SentAt.IsZero(), "expected SentAt to be non-zero")
 }
 
+func TestExtractMessages_SupportPSTDates(t *testing.T) {
+	f, err := pstreader.Open(supportPST(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, f.Close()) })
+	checked := 0
+	err = f.WalkFolders(func(entry pstreader.FolderEntry, folder *pstlib.Folder) error {
+		if entry.MsgCount == 0 {
+			return nil
+		}
+		iter, err := folder.GetMessageIterator()
+		if err != nil {
+			return fmt.Errorf("read fixture dates: %w", err)
+		}
+		for iter.Next() {
+			msg := iter.Value()
+			got := pstreader.ExtractMessage(msg, entry.Path)
+			if got == nil {
+				continue
+			}
+			require.NoError(t, got.DateError)
+			props, ok := msg.Properties.(*properties.Message)
+			require.True(t, ok)
+			for _, date := range []struct {
+				decoded int64
+				got     time.Time
+			}{{props.GetClientSubmitTime(), got.SentAt}, {props.GetMessageDeliveryTime(), got.ReceivedAt}, {props.GetCreationTime(), got.CreationTime}} {
+				if date.decoded == 0 {
+					continue
+				}
+				want := time.Unix(0, date.decoded).UTC()
+				if want.Year() >= 1990 && want.Year() <= 2030 {
+					assert.Equal(t, want, date.got)
+					checked++
+				}
+			}
+		}
+		return iter.Err()
+	})
+	require.NoError(t, err)
+	assert.Positive(t, checked)
+}
+
 // TestExtractMessages_NonEmailsSkipped verifies that non-email items (contacts,
 // calendar, tasks) do not appear in the extracted message list.
 func TestExtractMessages_NonEmailsSkipped(t *testing.T) {
@@ -153,6 +198,9 @@ func TestReadAttachments_SupportPST(t *testing.T) {
 			for i, att := range atts {
 				assert.NotEmpty(t, att.Content, "attachment %d (%q) has empty content", i, att.Filename)
 			}
+			limited, err := pstreader.ReadAttachments(msg, 1)
+			require.Error(t, err, "attachment limit must not silently drop content")
+			assert.Empty(t, limited)
 		}
 		return nil
 	})

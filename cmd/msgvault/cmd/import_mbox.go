@@ -22,6 +22,8 @@ var (
 	importMboxNoResume           bool
 	importMboxCheckpointInterval int
 	importMboxNoAttachments      bool
+	importMboxMaxMessageBytes    int64
+	importMboxRawOnlyHashes      []string
 	noDefaultIdentityImportMbox  bool
 )
 
@@ -60,6 +62,12 @@ Examples:
 `,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if importMboxMaxMessageBytes < 0 {
+			return errors.New("--max-message-bytes cannot be negative")
+		}
+		if _, err := importer.ParseRawOnlyAttachmentHashes(importMboxRawOnlyHashes); err != nil {
+			return err
+		}
 		state := invocationFromCommand(cmd)
 		if state == nil || state.cfg == nil {
 			return errors.New("configuration is unavailable")
@@ -268,14 +276,16 @@ Examples:
 
 		for _, mboxPath := range mboxFiles {
 			summary, err := importer.ImportMbox(ctx, st, mboxPath, importer.MboxImportOptions{
-				SourceType:         importMboxSourceType,
-				Identifier:         identifier,
-				Labels:             importMboxLabels,
-				NoResume:           importMboxNoResume,
-				CheckpointInterval: importMboxCheckpointInterval,
-				AttachmentsDir:     attachmentsDir,
-				RemoteImages:       configuredRemoteImageFetcher(cfg),
-				Logger:             logger,
+				SourceType:              importMboxSourceType,
+				Identifier:              identifier,
+				Labels:                  importMboxLabels,
+				NoResume:                importMboxNoResume,
+				CheckpointInterval:      importMboxCheckpointInterval,
+				MaxMessageBytes:         importMboxMaxMessageBytes,
+				RawOnlyAttachmentSHA256: importMboxRawOnlyHashes,
+				AttachmentsDir:          attachmentsDir,
+				RemoteImages:            configuredRemoteImageFetcher(cfg),
+				Logger:                  logger,
 			})
 			if err != nil {
 				return err
@@ -394,5 +404,7 @@ func init() {
 	importMboxCmd.Flags().BoolVar(&importMboxNoResume, "no-resume", false, "Do not resume from an interrupted import")
 	importMboxCmd.Flags().IntVar(&importMboxCheckpointInterval, "checkpoint-interval", 200, "Save progress every N messages")
 	importMboxCmd.Flags().BoolVar(&importMboxNoAttachments, "no-attachments", false, "Do not store attachments (disk or database). Messages will still be marked as having attachments. Note: rerunning later without --no-attachments will not backfill attachments for already-imported messages.")
+	importMboxCmd.Flags().Int64Var(&importMboxMaxMessageBytes, "max-message-bytes", 0, "Maximum message size in bytes (0 uses 128 MiB default; individual lines are limited to 32 MiB)")
+	importMboxCmd.Flags().StringSliceVar(&importMboxRawOnlyHashes, "raw-only-attachment-sha256", nil, "Keep matching decoded attachment contents only in raw MIME; omit their attachment rows/files (SHA256, repeatable or comma-separated; fresh imports only)")
 	importMboxCmd.Flags().BoolVar(&noDefaultIdentityImportMbox, "no-default-identity", false, noDefaultIdentityHelp)
 }

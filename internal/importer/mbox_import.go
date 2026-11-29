@@ -43,6 +43,9 @@ type MboxImportOptions struct {
 	// AttachmentsDir controls where attachments are written.
 	// If empty, attachments are not written to disk (but messages are still imported).
 	AttachmentsDir string
+	// RawOnlyAttachmentSHA256 retains matching decoded attachment bytes only
+	// in raw MIME, without creating attachment rows or files. Fresh imports only.
+	RawOnlyAttachmentSHA256 []string
 	// RemoteImages is nil unless remote image archiving was explicitly enabled.
 	RemoteImages *remoteimage.Fetcher
 
@@ -110,9 +113,15 @@ func ImportMbox(
 	if opts.SourceType == "google-groups" {
 		groupFallback = opts.Identifier
 	}
+	rawOnly, err := ParseRawOnlyAttachmentHashes(opts.RawOnlyAttachmentSHA256)
+	if err != nil {
+		return nil, err
+	}
 	ingestFn := opts.IngestFunc
 	if ingestFn == nil {
-		ingestFn = mboxMessageIngester(opts.RemoteImages, groupFallback)
+		ingestFn = mboxMessageIngesterWithOptions(opts.RemoteImages, groupFallback, rawMessageOptions{rawOnlyHashes: rawOnly})
+	} else if len(rawOnly) > 0 {
+		return nil, errors.New("raw-only attachments require the default mbox ingester")
 	}
 	log := opts.Logger
 	if log == nil {
@@ -499,13 +508,12 @@ func ImportMbox(
 				break
 			}
 			nextOffset := r.NextFromOffset()
-			if !checkpointBlocked {
-				lastCheckpointOffset = nextOffset
-			}
 			cp.ErrorsCount++
 			summary.Errors++
+			checkpointBlocked = true
+			hardErrors = true
 			log.Warn("mbox read error", "error", err, "next_offset", nextOffset)
-			continue
+			break
 		}
 
 		// Compute stable IDs:
@@ -597,6 +605,10 @@ func ingestRawEmail(
 }
 
 func mboxMessageIngester(images *remoteimage.Fetcher, groupFallback string) func(context.Context, *store.Store, int64, string, string, []int64, string, string, *mbox.Message, *slog.Logger) error {
+	return mboxMessageIngesterWithOptions(images, groupFallback, rawMessageOptions{})
+}
+
+func mboxMessageIngesterWithOptions(images *remoteimage.Fetcher, groupFallback string, opts rawMessageOptions) func(context.Context, *store.Store, int64, string, string, []int64, string, string, *mbox.Message, *slog.Logger) error {
 	return func(ctx context.Context, st *store.Store, sourceID int64, identifier, attachmentsDir string, labelIDs []int64, sourceMsgID, rawHash string, msg *mbox.Message, log *slog.Logger) error {
 		threadID := ""
 		if groupFallback != "" {
@@ -611,10 +623,10 @@ func mboxMessageIngester(images *remoteimage.Fetcher, groupFallback string) func
 		if t, ok := parseFromLineDate(msg.FromLine); ok {
 			fallbackDate = t
 		}
-		return ingestRawMessage(
+		return ingestRawMessageWithCompletion(
 			ctx, st, sourceID, identifier, attachmentsDir,
 			labelIDs, sourceMsgID, rawHash,
-			msg.Raw, fallbackDate, log, images, threadID,
+			msg.Raw, fallbackDate, log, images, threadID, opts,
 		)
 	}
 }
