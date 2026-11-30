@@ -3335,6 +3335,12 @@ See the [CLI field semantics](cli-reference.md#embeddings-status) and the
 [published OpenAPI schema](https://github.com/kenn-io/msgvault/blob/main/api/openapi.yaml).
 MCP exposes the same response through `get_embeddings_status` on API 3.21.0 or newer when vector search is enabled.
 
+Durable message-embedding receipts describe one pass. When a scheduler
+handoff defers part of a batch, its unfinished rows remain pending for a
+later pass. The receipt retains committed results and observed failures
+from that pass. A successful receipt does not mean the remaining backlog is
+empty; use the coverage counts for that.
+
 ## Verification content
 
 Delegated HTTP, CLI, and MCP message reads without `verification.read` replace detected verification messages' subjects, snippets, excerpts, bodies, conversation titles, and attachment filenames with `[verification content masked]`, and clear their HTML. Sender, date, labels, and IDs remain available. The modifier requires the operation's existing read permission and source grant. Owner reads and stored messages stay unchanged.

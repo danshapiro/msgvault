@@ -1133,3 +1133,110 @@ var _ interface {
 	RunBackstop(ctx context.Context, gen vector.GenerationID, scope operations.PassScope) (RunResult, error)
 	ReclaimStale(ctx context.Context) (int, error)
 } = (*Worker)(nil)
+
+// The real invocation store rejects counters that decrease between a
+// checkpoint and terminal receipt. A yielded batch must therefore stay out
+// of the uncommitted part of both, then be picked up by the next pass.
+func TestWorkerOperationPassAccountsForYield(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     string
+		attempted int64
+		succeeded int64
+		failed    int64
+		state     operations.State
+	}{
+		{"cooperative yield", "yield", 1, 1, 0, operations.StateSucceeded},
+		{"scheduler cancelled in-flight request", "scheduler-cancel", 1, 1, 0, operations.StateCancelled},
+		{"independent error during yield", "provider", 2, 1, 1, operations.StatePartial},
+		{"independent error joined with scheduler cancellation", "scheduler-provider", 2, 1, 1, operations.StateCancelled},
+		{"ordinary cancellation after a yield request", "cancel", 2, 1, 1, operations.StateCancelled},
+		{"provider failure before later yield", "prior-provider", 2, 1, 1, operations.StatePartial},
+		{"yield after durable singleton checkpoint", "downshift", 1, 1, 0, operations.StateSucceeded},
+		{"yield after an actual singleton stamp miss", "cas", 1, 0, 1, operations.StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkerFixture(t, 2)
+			recorder := testutil.NewTestStore(t)
+			ctx, requestYield := jobctx.WithPreemption(t.Context())
+			ctx, cancel := context.WithCancelCause(ctx)
+			t.Cleanup(func() { cancel(nil) })
+			batchSize := 1
+			calls := 0
+			if tc.setup == "downshift" || tc.setup == "cas" {
+				batchSize = 2
+			}
+			f.FakeClient.OnEmbed = func(inputs []string) ([][]float32, error) {
+				calls++
+				if tc.setup == "downshift" || tc.setup == "cas" {
+					if len(inputs) > 1 {
+						return nil, fmt.Errorf("batch rejected: %w", ErrPermanent4xx)
+					}
+					if tc.setup == "cas" {
+						_, err := f.MainDB.ExecContext(t.Context(), `UPDATE messages SET last_modified = '2099-01-01 00:00:00' WHERE id = 1`)
+						require.NoError(t, err)
+					}
+					requestYield()
+					return fakeVectors(inputs), nil
+				}
+				if calls == 1 {
+					return fakeVectors(inputs), nil
+				}
+				if tc.setup == "prior-provider" && calls == 2 {
+					return nil, errProviderUnavailable
+				}
+				requestYield()
+				switch tc.setup {
+				case "scheduler-cancel":
+					cancel(jobctx.ErrYieldedToWaiter)
+					return nil, context.Canceled
+				case "cancel":
+					cancel(context.Canceled)
+					return nil, context.Canceled
+				case "provider":
+					return nil, errors.Join(jobctx.ErrYieldedToWaiter, errProviderUnavailable)
+				case "scheduler-provider":
+					cancel(jobctx.ErrYieldedToWaiter)
+					return nil, errors.Join(context.Canceled, errProviderUnavailable)
+				default:
+					return nil, jobctx.ErrYieldedToWaiter
+				}
+			}
+			worker := NewWorker(WorkerDeps{
+				Backend: f.Backend, VectorsDB: f.VectorsDB, MainDB: f.MainDB,
+				Store: f.Store, Client: f.FakeClient, BatchSize: batchSize, Recorder: recorder,
+			})
+			scope := operations.PassScope{
+				Key: "scheduled:message:yield", Trigger: operations.TriggerScheduled,
+				StartedAt: time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC),
+			}
+			result, err := worker.RunOnce(ctx, f.BuildingGen, scope)
+			assert.False(t, result.ScanComplete, "stopping a pass does not mean the scan completed")
+			switch tc.setup {
+			case "provider", "scheduler-provider":
+				require.ErrorIs(t, err, errProviderUnavailable)
+			case "cancel":
+				require.ErrorIs(t, err, context.Canceled)
+			default:
+				require.NoError(t, err)
+			}
+			runs := messageEmbeddingOperationRuns(t, recorder)
+			require.Len(t, runs, 1)
+			assert.Equal(t, tc.state, runs[0].State)
+			assert.Equal(t, tc.attempted, operationCounter(runs[0], operations.CounterAttempted))
+			assert.Equal(t, tc.succeeded, operationCounter(runs[0], operations.CounterSucceeded))
+			assert.Equal(t, tc.failed, operationCounter(runs[0], operations.CounterFailed))
+			pending := 2 - int(tc.succeeded)
+			assert.Equal(t, pending, countMissing(t, f.MainDB, int64(f.BuildingGen)))
+
+			f.FakeClient.OnEmbed = nil
+			scope.Key += ":next"
+			scope.StartedAt = scope.StartedAt.Add(time.Minute)
+			next, err := worker.RunOnce(t.Context(), f.BuildingGen, scope)
+			require.NoError(t, err)
+			assert.Equal(t, pending, next.Succeeded, "uncommitted work must be retried")
+			assert.True(t, next.ScanComplete)
+			assert.Zero(t, countMissing(t, f.MainDB, int64(f.BuildingGen)))
+		})
+	}
+}

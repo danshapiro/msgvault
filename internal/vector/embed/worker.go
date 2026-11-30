@@ -423,7 +423,7 @@ func (w *Worker) run(
 		}
 		res.Claimed += len(ids)
 		diagnosticRun(ctx).beginBatch(len(ids), batchStart)
-		outcomes.attempt(ids)
+		outcomes.beginBatch(ids)
 		// batchMax is the highest id in this scan slice; once the batch is
 		// stamped these rows drop out of the predicate, but advancing the
 		// cursor past them avoids re-scanning the covered prefix.
@@ -435,6 +435,7 @@ func (w *Worker) run(
 		}
 		if err != nil {
 			if w.stopIfYielded(ctx, gen) || jobctx.StopRequested(ctx) {
+				outcomes.deferBatchOnYield(ctx, err)
 				return res, stopError(ctx, err)
 			}
 			// The downshift drain below recovers a rejected batch one message
@@ -456,9 +457,11 @@ func (w *Worker) run(
 					ctx, gen, ids, eb.fresh, &res, &completedRows, outcomes,
 				)
 				if w.stopIfYielded(ctx, gen) {
+					outcomes.deferBatchOnYield(ctx, drainErr)
 					return res, stopError(ctx, drainErr)
 				}
 				if jobctx.StopRequested(ctx) {
+					outcomes.deferBatchOnYield(ctx, drainErr)
 					res.Succeeded += embedded
 					return res, stopError(ctx, drainErr)
 				}
@@ -559,6 +562,7 @@ func (w *Worker) run(
 				missed, serr := w.stampSkipped(ctx, gen, skipIDs, eb.lastModified)
 				if serr != nil {
 					if w.stopIfYielded(ctx, gen) {
+						outcomes.deferBatchOnYield(ctx, serr)
 						return res, nil
 					}
 					res.Failed += len(skipIDs)
@@ -574,6 +578,7 @@ func (w *Worker) run(
 				w.logCASMisses(gen, missed)
 				// Count only rows actually stamped (a CAS miss was not stamped).
 				stampedRows := len(skipIDs) - len(missed)
+				outcomes.attempt(missed)
 				outcomes.succeed(idsWithout(skipIDs, missed))
 				outcomes.checkpoint(ctx)
 				completedRows += stampedRows
@@ -597,6 +602,7 @@ func (w *Worker) run(
 				return res, err
 			}
 			if w.stopIfYielded(ctx, gen) {
+				outcomes.deferBatchOnYield(ctx, err)
 				return res, nil
 			}
 			res.Failed += len(eb.embeddedIDs)
@@ -621,6 +627,7 @@ func (w *Worker) run(
 			skipMissed, err = w.stampSkipped(ctx, gen, skipIDs, eb.lastModified)
 			if err != nil {
 				if w.stopIfYielded(ctx, gen) {
+					outcomes.deferBatchOnYield(ctx, err)
 					return res, nil
 				}
 				res.Failed += len(skipIDs)
@@ -635,6 +642,7 @@ func (w *Worker) run(
 			}
 			// The skip stamps are committed, so they succeed even if the
 			// coverage stamp below fails; later scans will not find them.
+			outcomes.attempt(skipMissed)
 			outcomes.succeed(idsWithout(skipIDs, skipMissed))
 			outcomes.checkpoint(ctx)
 		}
@@ -644,6 +652,7 @@ func (w *Worker) run(
 		missed, serr := w.stampCovered(ctx, gen, eb.embeddedIDs, eb.lastModified)
 		if serr != nil {
 			if w.stopIfYielded(ctx, gen) {
+				outcomes.deferBatchOnYield(ctx, serr)
 				return res, nil
 			}
 			res.Failed += len(eb.embeddedIDs)
@@ -663,6 +672,7 @@ func (w *Worker) run(
 		}
 		missed = append(missed, skipMissed...)
 		w.logCASMisses(gen, missed)
+		outcomes.attempt(missed)
 		outcomes.succeed(idsWithout(append(append([]int64(nil), eb.embeddedIDs...), skipIDs...), missed))
 		outcomes.checkpoint(ctx)
 
@@ -1163,6 +1173,7 @@ func (w *Worker) downshiftDrain(
 				}
 				w.logCASMisses(gen, missed)
 				stampedSkip := len(skip) - len(missed)
+				outcomes.attempt(missed)
 				outcomes.succeed(idsWithout(skip, missed))
 				outcomes.checkpoint(ctx)
 				stamped += stampedSkip
@@ -1226,6 +1237,7 @@ func (w *Worker) downshiftDrain(
 		stampedHere := len(eb.embeddedIDs) - len(missed)
 		res.Truncated += eb.truncated
 		outcomes.addTruncated(eb.truncated)
+		outcomes.attempt(missed)
 		outcomes.succeed(idsWithout(eb.embeddedIDs, missed))
 		outcomes.checkpoint(ctx)
 		embedded += stampedHere
@@ -1290,6 +1302,7 @@ func (w *Worker) downshiftDrain(
 		}
 		w.logCASMisses(gen, missed)
 		stampedDrops := len(deferredDrops) - len(missed)
+		outcomes.attempt(missed)
 		outcomes.fail(idsWithout(deferredDrops, missed))
 		// Dropped messages are not recovered, so their rejection is the batch's
 		// error. A drop whose stamp missed will be retried, so it is not.

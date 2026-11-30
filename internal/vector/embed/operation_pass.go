@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"go.kenn.io/msgvault/internal/jobctx"
 	"go.kenn.io/msgvault/internal/operations"
 	"go.kenn.io/msgvault/internal/vector"
 )
@@ -166,6 +167,7 @@ func runResultFromOperationRun(run *operations.Run) (RunResult, error) {
 
 type messagePassOutcomes struct {
 	pass      *operationPass
+	batch     []int64 // provisional until the batch has an outcome or exits without yielding
 	attempted map[int64]struct{}
 	succeeded map[int64]struct{}
 	failed    map[int64]struct{}
@@ -176,6 +178,26 @@ func newMessagePassOutcomes(pass *operationPass) *messagePassOutcomes {
 	return &messagePassOutcomes{
 		pass: pass, attempted: make(map[int64]struct{}),
 		succeeded: make(map[int64]struct{}), failed: make(map[int64]struct{}),
+	}
+}
+
+func (o *messagePassOutcomes) beginBatch(ids []int64) {
+	o.settleBatch()
+	o.batch = ids
+}
+
+func (o *messagePassOutcomes) settleBatch() {
+	o.attempt(o.batch)
+	o.batch = nil
+}
+
+// deferBatchOnYield leaves unprocessed rows eligible for the next pass. Only
+// a scheduler-owned stop with no independent error can defer the current
+// batch. Earlier attempts and already observed results stay in the receipt.
+func (o *messagePassOutcomes) deferBatchOnYield(ctx context.Context, err error) {
+	yielding := jobctx.YieldedToWaiter(ctx) || (ctx.Err() == nil && jobctx.PreemptionRequested(ctx))
+	if yielding && jobctx.ErrorAfterYield(ctx, err) == nil {
+		o.batch = nil
 	}
 }
 
@@ -207,6 +229,9 @@ func (o *messagePassOutcomes) addTruncated(count int) {
 }
 
 func (o *messagePassOutcomes) counters(final bool) operations.InvocationCounters {
+	if final {
+		o.settleBatch()
+	}
 	failed := int64(len(o.failed))
 	if final {
 		accounted := len(o.succeeded) + len(o.failed)
@@ -219,6 +244,9 @@ func (o *messagePassOutcomes) counters(final bool) operations.InvocationCounters
 }
 
 func (o *messagePassOutcomes) checkpoint(ctx context.Context) {
+	// A singleton or skip stamp may settle part of a batch. Publish those
+	// outcomes now, without raising the durable attempted count for rows
+	// that might still be deferred. Final counters can never go backwards.
 	o.pass.checkpoint(ctx, o.counters(false))
 }
 
