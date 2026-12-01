@@ -199,6 +199,8 @@ type RunResult struct {
 	Claimed, Succeeded, Failed, Truncated int
 	// ScanComplete reports an exhausted scan rather than an interrupted pass.
 	ScanComplete bool
+	// PausedForBudget records the observed boundary, not just an elapsed timer.
+	PausedForBudget bool
 	// PersonsPending preserves unfinished person work when the message scan is complete.
 	PersonsPending bool
 	// Contextual is set by ContextWorker. The ordinary Worker leaves it nil.
@@ -355,7 +357,10 @@ func (w *Worker) runOperationPass(
 		// Finish the snapshot while the run is still active, so status never
 		// sees a closed run with an unfinished snapshot.
 		diagnostics.finish(retErr)
-		pass.finish(ctx, outcomes.counters(true), retErr)
+		finishErr := pass.finish(ctx, outcomes.counters(true), retErr)
+		if backstop && backstopPauseEnabled(ctx) && finishErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("record budgeted backstop: %w", finishErr))
+		}
 	}()
 	return w.run(ctx, gen, backstop, outcomes)
 }
@@ -407,6 +412,13 @@ func (w *Worker) run(
 				return res, nil
 			}
 			return res, fmt.Errorf("RunOnce: %w", err)
+		}
+		if backstop && backstopPauseDue(ctx) {
+			if consecutiveFailures > 0 && lastErr != nil {
+				return res, fmt.Errorf("embedding failure still unresolved at budget boundary: %w", lastErr)
+			}
+			res.PausedForBudget = true
+			return res, nil
 		}
 		// Close the previous batch so this scan is not charged to it.
 		diagnosticRun(ctx).completeBatch()

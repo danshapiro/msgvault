@@ -81,21 +81,23 @@ func (p *operationPass) finish(
 	ctx context.Context,
 	counters operations.InvocationCounters,
 	runErr error,
-) {
+) error {
 	if p == nil {
-		return
+		return nil
 	}
 	publicError := operationPublicError(ctx, runErr)
 	state, err := operations.DeriveInvocationState(p.kind, counters, publicError)
 	if err != nil {
 		p.log.Error("operation recorder finish state failed", "kind", p.kind, "error", err)
-		return
+		return err
 	}
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), operationRecorderTimeout)
 	defer cancel()
 	if err := p.recorder.Finish(finishCtx, p.id, counters, state, publicError); err != nil {
 		p.log.Error("operation recorder finish failed", "kind", p.kind, "error", err)
+		return err
 	}
+	return nil
 }
 
 func operationPublicError(ctx context.Context, runErr error) *operations.PublicError {

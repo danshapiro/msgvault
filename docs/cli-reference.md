@@ -4192,10 +4192,18 @@ msgvault embeddings build [flags]
 | `--full-rebuild` | Create a new index generation and rebuild from scratch. The new generation is activated atomically once coverage reaches zero. Same-model rebuilds keep serving the previous active generation in the meantime, but active-generation top-ups are frozen until activation; model or dimension changes return `index_stale` for vector/hybrid search until the new generation activates. If the daemon started before the settings changed, run `msgvault daemon restart` after the rebuild. |
 | `--yes` | Skip the confirmation prompt that `--full-rebuild` otherwise requires. |
 | `--backstop` | Run a full-scan pass that ignores the per-generation watermark to recover missing coverage skipped by incremental scans. Already-covered messages are skipped. |
+| `--pause-at <RFC3339>` | For automation of an ordinary active-generation backstop, finish the current batch at the budget boundary and leave remaining work for another run. Requires `--backstop` and `--expect-active-generation`; incompatible with rebuilds, one-off account/collection scopes and contextual embeddings. |
+| `--expect-active-generation <id>` | Refuse to run a budgeted backstop if another generation is selected. |
 | `--account <identifier>` | Limit embedding to this account, by identifier or display name — numeric source IDs are rejected (repeatable). Overrides `[vector.embed.scope] accounts` for this run; configured `message_types` still apply. After activating this one-off scope, add the equivalent accounts to config and restart the daemon before searching. |
 | `--collection <name>` | Limit embedding to this collection's accounts (repeatable). Can be combined with `--account`; the scope is the union. This is a one-run override; persist the resolved accounts in config before restarting the daemon. |
 
 Without `--full-rebuild`, the command is incremental: it resumes any in-flight rebuild that matches the configured embedding settings, otherwise scans for live messages still missing coverage in the active generation, then exits. Safe to schedule via cron (or let `msgvault serve` do it via `[vector.embed.schedule]`).
+
+A budgeted run writes an `Embedding backstop terminal` line when the scan
+completes or a clean pause is recorded. A pause requires committed
+embeddings; stopping before useful work, a failed batch, or an interrupted
+process remains an error. The next backstop skips committed rows. The
+budget is not a hard deadline: supervise it separately for stuck batches.
 
 The account scope is part of the generation fingerprint, so building with a
 different `--account`/`--collection` set than the active generation requires

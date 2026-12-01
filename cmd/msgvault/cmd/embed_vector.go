@@ -32,6 +32,13 @@ func runEmbed(cmd *cobra.Command) error {
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 	errOut := cmd.ErrOrStderr()
+	budget, err := embeddingBackstopBudgetFromFlags(cmd)
+	if err != nil {
+		return err
+	}
+	if budget != nil && cfg.Vector.Embeddings.EffectiveAPIFormat() == vector.APIFormatVoyageContextual {
+		return errors.New("budgeted backstop requires the ordinary message embedding worker")
+	}
 	release, err := acquireDirectSQLiteWriteLock(ctx, cfg, state)
 	if err != nil {
 		return err
@@ -141,6 +148,10 @@ func runEmbed(cmd *cobra.Command) error {
 		return err
 	}
 
+	if budget != nil && (rebuildInProgress || gen != budget.generation) {
+		return fmt.Errorf("budgeted backstop expected active generation %d; selected %d (building=%t)", budget.generation, gen, rebuildInProgress)
+	}
+
 	// "Pending" is now the count of live messages still needing work for
 	// this generation (embed_gen <> gen), read from the main DB coverage
 	// rather than a queue table.
@@ -189,6 +200,9 @@ func runEmbed(cmd *cobra.Command) error {
 		return fmt.Errorf("configure embedding runtime: %w", err)
 	}
 
+	if budget != nil {
+		return runBudgetedEmbeddingBackstop(ctx, runtime.Runner, budget, out)
+	}
 	res, err := runEmbeddingPasses(ctx, runtime.Runner, gen, embedBackstop,
 		cfg.Vector.Embeddings.EffectiveAPIFormat(), errOut)
 	if err != nil {

@@ -511,7 +511,7 @@ func (w *GenerationWorker) RunBackstop(
 		return RunResult{}, fmt.Errorf("person embedding backstop scope: %w", err)
 	}
 	messageResult, messageErr := w.messages.RunBackstop(ctx, gen, messageScope)
-	if jobctx.StopRequested(ctx) {
+	if messageResult.PausedForBudget || jobctx.StopRequested(ctx) {
 		messageResult.PersonsPending = true
 		return messageResult, newGenerationRunError(messageErr, nil)
 	}

@@ -88,6 +88,8 @@ OpenAI-compatible endpoint or local_only = true for the shared local server.`,
 	cmd.Flags().BoolVar(&embedYes, "yes", false, "Skip confirmation prompts")
 	cmd.Flags().BoolVar(&embedBackstop, "backstop", false,
 		"Full-scan pass that ignores the per-generation watermark, catching any straggler messages the incremental scan skipped (idempotent)")
+	cmd.Flags().String("pause-at", "", "Pause at the next batch boundary at this RFC3339 time (ordinary active-generation backstop only)")
+	cmd.Flags().Int64("expect-active-generation", 0, "Require this active generation when using --pause-at")
 	cmd.Flags().StringArrayVar(&embedAccounts, "account", nil,
 		"Limit embedding to this account (repeatable); overrides [vector.embed.scope] accounts for this run")
 	cmd.Flags().StringArrayVar(&embedCollections, "collection", nil,
@@ -96,6 +98,9 @@ OpenAI-compatible endpoint or local_only = true for the shared local server.`,
 }
 
 func runEmbeddingsBuild(cmd *cobra.Command, args []string) error {
+	if _, err := embeddingBackstopBudgetFromFlags(cmd); err != nil {
+		return err
+	}
 	if !isDaemonCLISubprocess() {
 		return runEmbeddingsBuildHTTP(cmd, args)
 	}
