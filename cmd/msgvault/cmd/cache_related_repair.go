@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/store"
@@ -125,7 +124,7 @@ func (k relatedChangeKinds) datasets() map[string]bool {
 // watermark for an append. Label definitions are always replaced.
 func exportRelatedDatasets(
 	ctx context.Context, db sqlRunner, snapshot *cacheSourceSnapshot,
-	lastMessageID int64, stagingRoot string, afterMessageIDs map[string]int64,
+	lastMessageID int64, export cacheExport, afterMessageIDs map[string]int64,
 ) error {
 	parents, children := make(map[string]string), make(map[string]string)
 	for _, dataset := range []string{"message_recipients", "message_labels", tableAttachments} {
@@ -189,7 +188,7 @@ func exportRelatedDatasets(
 		if _, ok := afterMessageIDs[item.dataset]; !ok {
 			continue
 		}
-		if err := copyParquet(ctx, db, filepath.Join(stagingRoot, item.dataset), "data.parquet", item.selectSQL); err != nil {
+		if err := export.dataset(ctx, db, item.dataset, "data.parquet", item.selectSQL); err != nil {
 			return fmt.Errorf("export related dataset %s: %w", item.dataset, query.HintRepairEncoding(err))
 		}
 	}
