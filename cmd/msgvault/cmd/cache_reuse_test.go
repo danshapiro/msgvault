@@ -3,9 +3,9 @@ package cmd
 import (
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -49,10 +49,10 @@ func TestScheduledCalendarRefreshReusesUnchangedPartitions(t *testing.T) {
 			step := 0
 			refresh := func(events ...gcal.Event) {
 				t.Helper()
-				token := fmt.Sprint(step)
+				token := strconv.Itoa(step)
 				step++
 				api.IncEvents[token] = [][]gcal.Event{events}
-				api.IncNextToken[token] = fmt.Sprint(step)
+				api.IncNextToken[token] = strconv.Itoa(step)
 				r, err := syncer.Incremental(t.Context())
 				require.NoError(err)
 				require.Equal(1, r.CalendarsSynced)
