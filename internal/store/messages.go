@@ -1591,6 +1591,21 @@ func upsertMessageWithMode(q querier, d Dialect, msg *Message, policy senderUpda
 			return 0, fmt.Errorf("read bodyless message journal state: %w", err)
 		}
 	}
+	// Calendar edits can arrive without an organizer, a sync run, or any
+	// recipient change. The attribution trigger does not cover these fields.
+	// Compare against the old row under the same writer lock as the upsert.
+	if prior.found && msg.MessageType == "calendar_event" && d.DriverName() != postgresDriverName {
+		if _, err := q.Exec(`
+			INSERT INTO cache_related_change_journal (dataset, message_id)
+			SELECT 'message_facts', id FROM messages WHERE id = ? AND (
+				message_type IS NOT ? OR conversation_id IS NOT ? OR sent_at IS NOT ?
+				OR subject IS NOT ? OR snippet IS NOT ? OR size_estimate IS NOT ?
+				OR list_id IS NOT ? OR rfc822_message_id IS NOT COALESCE(NULLIF(rfc822_message_id, ''), ?)
+			)`, prior.id, msg.MessageType, msg.ConversationID, msg.SentAt,
+			msg.Subject, msg.Snippet, msg.SizeEstimate, msg.ListID, msg.RFC822MessageID); err != nil {
+			return 0, fmt.Errorf("journal calendar event edit: %w", err)
+		}
+	}
 	sql := upsertMessageSQL(d.Now(), policy)
 	sourceIsFromMe := msg.IsFromMe && !msg.IdentityDerivedIsFromMe
 	identityIsFromMe := msg.IsFromMe && msg.IdentityDerivedIsFromMe

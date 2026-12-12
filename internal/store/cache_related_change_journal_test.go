@@ -1,7 +1,10 @@
 package store_test
 
 import (
+	"database/sql"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -154,4 +157,46 @@ func TestCacheRelatedChangeJournalTracksHiddenTextFlag(t *testing.T) {
 	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM cache_related_change_journal
 		WHERE seq > ? AND dataset = 'message_facts' AND message_id = ?`, baseline, messageID).Scan(&count))
 	assert.Equal(t, 1, count)
+}
+
+func TestCalendarCacheFactsWithoutOrganizer(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewSQLiteTestStoreAt(t, filepath.Join(t.TempDir(), "archive.db"))
+	src, err := st.GetOrCreateSource("gcal", "owner@example.com")
+	require.NoError(err)
+	conv, err := st.EnsureConversationWithType(src.ID, "series", "calendar", "Series")
+	require.NoError(err)
+	msg := &store.Message{SourceID: src.ID, ConversationID: conv, SourceMessageID: "appointment"}
+	msg.MessageType = "calendar_event"
+	id, err := st.UpsertMessageContext(t.Context(), msg)
+	require.NoError(err)
+	facts := func() int {
+		var n int
+		require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM cache_related_change_journal
+ WHERE message_id=? AND dataset='message_facts'`, id).Scan(&n))
+		return n
+	}
+	update := func() {
+		got, err := st.UpsertMessageContext(t.Context(), msg)
+		require.NoError(err)
+		require.Equal(id, got)
+	}
+	initial := facts()
+	update()
+	assert.Equal(initial, facts(), "identical facts")
+	msg.Subject = sql.NullString{String: "Moved", Valid: true}
+	update()
+	assert.Equal(initial+1, facts())
+	msg.SentAt = sql.NullTime{Time: time.Date(2023, 4, 2, 12, 0, 0, 0, time.UTC), Valid: true}
+	update()
+	assert.Equal(initial+2, facts())
+	msg.Snippet = sql.NullString{String: "Afternoon", Valid: true}
+	update()
+	assert.Equal(initial+3, facts())
+	msg.SizeEstimate++
+	update()
+	assert.Equal(initial+4, facts())
+	update()
+	assert.Equal(initial+4, facts(), "identical delivery after edits")
 }
